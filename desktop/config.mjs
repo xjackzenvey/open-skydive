@@ -1,8 +1,9 @@
+import { qwenConfig, publicQwenConfig } from './live/config.mjs'
 import { parseEnv } from 'node:util'
 import { readFileSync } from 'node:fs'
 import { DEFAULT_VALEN_MODEL, DEFAULT_VALEN_URL } from './valen-decision.mjs'
 import { DEFAULT_ANTHROPIC_MODEL } from './anthropic.mjs'
-import { DEFAULT_GEMINI_LIVE_MODEL, GEMINI_LIVE_ORIGIN } from './gemini-live.mjs'
+import { DEFAULT_GEMINI_LIVE_MODEL, GEMINI_LIVE_ORIGIN } from './live/providers/gemini.mjs'
 import { DEFAULT_GEMINI_MODEL, GEMINI_ORIGIN, normalizeGeminiModel } from './gemini-vision.mjs'
 import { isOllamaCloudModel } from './local-discovery.mjs'
 import { isLoopbackUrl, isPrivateNetworkUrl } from './chat-vision.mjs'
@@ -116,6 +117,7 @@ export function loadConfig(file, env = process.env) {
     deepseekKey: opts.DEEPSEEK_API_KEY?.trim(),
     geminiKey,
     geminiLiveModel,
+    qwenLive: qwenConfig(opts),
     geminiModel,
     anthropicKey,
     anthropicModel,
@@ -238,6 +240,7 @@ export function modelMenu(config) {
     ...(config.geminiKey && {
       gemini: { ...describe(selectModel(config, 'gemini')), endpoint: GEMINI_ORIGIN },
     }),
+    ...publicQwenConfig(config.qwenLive),
     ...(config.geminiKey && config.geminiLiveModel && {
       geminiLive: {
         configured: true,

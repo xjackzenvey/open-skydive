@@ -5,7 +5,7 @@ import { checkReplan, checkRisk, confirmListSelection, createLabelObserver, step
 import { buildDeciders, configureExecution, developmentDecisions } from './decision-provider.mjs'
 import { DuplexPreview } from './duplex-preview.mjs'
 import { AudioCoordinator, speechEvidence, SpeechTurns } from './duplex.mjs'
-import { GeminiLiveSession, LIVE_INPUT_SAMPLE_RATE, submitLiveProposal } from './gemini-live.mjs'
+import { LiveSession, liveOptions, LIVE_INPUT_SAMPLE_RATE, submitLiveProposal } from './live/index.mjs'
 import { IncrementalPlan, speechRoute, VoiceOnset } from './incremental.mjs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, dirname } from 'node:path'
@@ -53,7 +53,7 @@ import { defaultVisionSlot, loadConfig, modelMenu, selectModel } from './config.
 import { createOcrReader, resolveLabel } from './ocr.mjs'
 import { screenRows, textPlan } from './text-model.mjs'
 import { nativePlanner as createNativePlanner, supportsAxTree, verifyScreenGoal, visualReviewer } from './native-route.mjs'
-import { landmarks, tagLiveFrame } from './landmarks.mjs'
+import { landmarks } from './landmarks.mjs'
 import { indexDeepSeek } from './deepseek-vision.mjs'
 import { ControlIndex } from './control-index.mjs'
 import { planWithGoalCheck, requiresSave } from './goal-check.mjs'
@@ -88,7 +88,8 @@ let config = base,
   voiceProgress = ''
 
 function syncDeciders(next = config) {
-  config = next
+  // A saved planner connection has its own credentials. Live is selected separately.
+  config = next !== base && base.qwenLive ? { ...next, qwenLive: base.qwenLive } : next
   deciders = buildDeciders(config, { base, development, timing })
   goalVerifier = deciders.goalVerifier
   fastProvider = deciders.fastProvider
@@ -866,6 +867,7 @@ const host = {
   },
   async plan(task, signal) {
     if (task.live) return planLiveProposal(task, signal)
+    if (task.config.mode === 'qwen-live') throw Error('请先连接千问实时会话')
     const flow = task.flow
     let feedback
     if (flow) {
@@ -1392,7 +1394,12 @@ function stopLiveFrameLoop() {
 
 async function captureLiveFrame(force = false) {
   const live = geminiLive
-  if (!live?.ready || !live.screenSharing || !control || liveFrameController) return
+  if (!live?.ready || !live.screenSharing || !control) return
+  if (liveFrameController) {
+    if (!force) return
+    liveFrameController.abort()
+  }
+  if (live.protocol && !live.protocol.acceptsFrame()) return
   const turnId = live.turnId
   const controller = (liveFrameController = new AbortController())
   try {
@@ -1403,7 +1410,7 @@ async function captureLiveFrame(force = false) {
     if (controller.signal.aborted || geminiLive !== live || !live.ready || !live.screenSharing) return
     if (beforeFocus !== afterFocus || turnId !== live.turnId) return
     const evidence = visualEvidence(electron.nativeImage, frame)
-    live.sendFrame(frame, {
+    return live.sendFrame(frame, {
       displayId: control.display.id,
       regionKey: liveRegionKey(),
       focusToken: afterFocus,
@@ -1426,7 +1433,7 @@ function startLiveFrameLoop() {
   void captureLiveFrame(true)
   liveFrameTimer = setInterval(() => {
     void captureLiveFrame(false)
-  }, 1000)
+  }, geminiLive.frameIntervalMs)
   liveFrameTimer.unref?.()
 }
 
@@ -1528,24 +1535,21 @@ function stopLive(reason = 'closed') {
 }
 
 async function startLive(options = {}) {
-  if (options?.consent !== true) throw Error('请先确认 Gemini Live 数据共享说明后再开启')
-  if (!config.geminiKey) throw Error('Gemini Live 需要先配置 Gemini API 密钥')
-  if (!config.geminiLiveModel) throw Error('Gemini Live 模型名称无效')
+  if (options?.consent !== true) throw Error('请先确认实时会话数据共享说明')
+  if (session.config.mode === 'qwen-live' && options.provider !== 'qwen') throw Error('当前桌面仅允许千问实时连接')
+  const settings = liveOptions(config, options, electron.nativeImage, captureLiveFrame)
+  const needsMic = !settings.protocol || settings.protocol.inputMode === 'microphone'
   stopLive('restarting')
   const run = liveRun
-  const allowed = process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
+  const allowed = !needsMic || process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
   if (run !== liveRun) return null
   if (!allowed) throw Error('麦克风权限未开启')
   audio.claimInput({
     id: 'gemini-live',
     stop: (reason) => stopLive(reason),
   })
-  const live = (geminiLive = new GeminiLiveSession(
-    {
-      apiKey: config.geminiKey,
-      model: config.geminiLiveModel,
-      tagFrame: (frame, id) => tagLiveFrame(electron.nativeImage, frame, id),
-    },
+  const live = (geminiLive = new LiveSession(
+    settings,
     {
       onState(status) {
         if (geminiLive === live) send('liveState', status)
@@ -1593,9 +1597,9 @@ async function startLive(options = {}) {
   try {
     await live.connect()
     if (geminiLive !== live) return null
-    liveMic = true
-    live.setMicActive(true)
-    return { sampleRate: LIVE_INPUT_SAMPLE_RATE, ...live.status() }
+    liveMic = needsMic
+    live.setMicActive(needsMic)
+    return { sampleRate: needsMic ? LIVE_INPUT_SAMPLE_RATE : null, ...live.status() }
   } catch (e) {
     if (geminiLive === live) stopLive('connect_failed')
     throw e
@@ -1610,7 +1614,7 @@ function setLiveScreenShare(options = {}) {
     return geminiLive?.status() ?? { state: 'disconnected', ready: false, screenSharing: false }
   }
   if (options?.consent !== true) throw Error('请先确认共享选区画面说明后再开启')
-  if (!geminiLive?.ready) throw Error('请先开启 Gemini Live 实时语音连接')
+  if (!geminiLive?.ready) throw Error('请先连接实时模型')
   if (!control) throw Error('请先开启桌面控制或桌面标注，再开启画面共享')
   if (session.config.mode === 'local' && !session.config.guide) {
     throw Error('纯本地模式下禁止开启云端画面共享，请切换到视觉模式或开启仅标注模式')
@@ -1934,6 +1938,7 @@ async function configure(options, notify = true) {
             supersedeSpeech()
           const liveActiveAction = Boolean((session.controller && session.task?.live) || geminiLive?.pendingCalls.size > 0)
           if (!onPanel && liveActiveAction) geminiLive?.interrupt('takeover')
+          else if (!onPanel && geminiLive?.protocol?.busy) geminiLive.interrupt('takeover')
           session.takeOver()
         },
         fault: (reason) => {
@@ -1965,6 +1970,7 @@ async function configure(options, notify = true) {
 }
 
 async function startMic(options = false) {
+  if (session.config.mode === 'qwen-live') throw Error('请在实时会话中选择麦克风输入')
   const inStudio = typeof options === 'object' && options !== null ? options.inStudio === true : options === true
   const isPtt = typeof options === 'object' && options !== null && options.ptt === true
   const isGlobalPtt = isPtt && options.global === true
@@ -2220,7 +2226,12 @@ function register() {
     if (testId !== undefined) return voiceTest.push(testId, chunk)
     if (tts.isGatingMic()) return
     if (liveMic && geminiLive?.ready && audio.inputOwner?.id === 'gemini-live') {
-      geminiLive.pushAudio(chunk)
+      try {
+        geminiLive.pushAudio(chunk)
+      } catch {
+        stopLive('audio_failed')
+        send('error', '实时音频传输失败')
+      }
       return
     }
     if (!mic || audio.inputOwner?.id !== 'local-mic') return
@@ -2243,7 +2254,7 @@ function register() {
     if (!valid(e)) return
     try {
       if (trayController?.captureBlocked() && (
-        ['configure', 'submit', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveScreenShare', 'resume'].includes(op) ||
+        ['configure', 'submit', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveSubmit', 'liveScreenShare', 'resume'].includes(op) ||
         (op === 'voiceTest' && !data?.stop) ||
         (op === 'testMic' && data) || (op === 'mic' && data && data.action !== 'cancel')
       )) throw Error('应用已暂停，请先唤出窗口')
@@ -2457,7 +2468,15 @@ function register() {
         case 'localAxClear':
           localAx.clear()
           return true
+        case 'liveSubmit':
         case 'submit':
+          if (op === 'liveSubmit' || session.config.mode === 'qwen-live') {
+            const live = geminiLive
+            if (!live?.ready || !live.protocol) throw Error('请先在设置中连接千问实时会话')
+            if (typeof data !== 'string' || !data.trim() || data.length > 2500) throw Error('请输入 1 到 2500 个字符')
+            if (/^(停止|取消|stop|cancel)$/i.test(data.trim())) return live.interrupt('user_interrupt')
+            return await live.protocol.submit(data.trim())
+          }
           if (typeof data === 'string') {
             supersedeSpeech()
             geminiLive?.interrupt('superseded')

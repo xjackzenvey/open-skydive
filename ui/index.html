@@ -369,6 +369,7 @@
           <option value="local">本地指令</option>
           <option value="deepseek" disabled hidden>DeepSeek 视觉</option>
           <option value="gemini" disabled hidden>Google Gemini</option>
+          <option value="qwen-live" disabled hidden>Qwen Live</option>
           <option value="valen" disabled hidden>Valen-Decision</option>
           <option value="vision">视觉模型</option>
           <option value="anthropic" disabled hidden>Anthropic Claude</option>
@@ -483,7 +484,16 @@
         <span>镜像站会收到你的 IP 地址和公开下载链接。下载后仍会校验文件。</span>
       </div>
       <details id="liveBox" hidden>
-        <summary>Gemini Live 实时语音<span id="liveBadge"></span></summary>
+        <summary>Live<span id="liveBadge"></span></summary>
+        <label class="setting"><span id="liveProviderLabel">实时模型</span>
+          <select id="liveProvider">
+            <option value="gemini">Gemini Live</option>
+            <option value="qwen">Qwen Live</option>
+          </select>
+        </label>
+        <label class="setting" id="liveInputRow" hidden><span id="liveInputLabel">指令来源</span>
+          <select id="liveInput"></select>
+        </label>
         <div id="liveDisclosure" class="disclosure"></div>
         <div class="setting">
           <span id="liveStatus" role="status">未连接</span>
@@ -634,7 +644,7 @@
           <option value="smart">智能</option>
           <option value="turbo">Turbo（自动发送）</option>
         </select>
-        <button id="panelLive" title="Gemini Live 实时语音状态" hidden></button>
+        <button id="panelLive" title="Live" hidden></button>
         <button id="erase" title="清除标注"><i data-icon="eraser"></i></button>
         <button id="leave" title="退出控制">退出 <kbd>Esc ×2</kbd></button>
       </div>
