@@ -62,10 +62,16 @@ const digits = [
 ]
 // Live text and video can arrive out of order. Put the observation ID in the
 // JPEG itself, below the captured pixels so no controls are covered.
-export function tagLiveFrame(nativeImage, frame, id) {
-  const source = nativeImage.createFromDataURL(frame)
+export function tagLiveFrame(nativeImage, frame, id, options) {
+  let source = nativeImage.createFromDataURL(frame)
+  const maxScale = options ? 7 : 4
+  if (options) {
+    const size = source.getSize()
+    const ratio = Math.min(1, options.width / size.width, (options.height - 9 * maxScale) / size.height)
+    if (ratio < 1) source = source.resize({ width: Math.max(1, Math.floor(size.width * ratio)), quality: 'good' })
+  }
   const { width, height } = source.getSize()
-  const scale = Math.min(4, Math.floor(width / (id.length * 6 + 2)))
+  const scale = Math.min(maxScale, Math.floor(width / (id.length * 6 + 2)))
   if (!scale || height < 2) throw Error('共享区域太小，请重新选择')
   const footer = 9 * scale
   const pixels = Buffer.alloc(width * footer * 4, Buffer.from([0, 0, 0, 255]))
@@ -85,7 +91,7 @@ export function tagLiveFrame(nativeImage, frame, id) {
     width, height: height + footer,
   })
   // toPoint maps 0..1000 to the first and last pixel centers.
-  return { image: 'data:image/jpeg;base64,' + image.toJPEG(86).toString('base64'), scaleY: (height + footer - 1) / (height - 1) }
+  return { image: 'data:image/jpeg;base64,' + image.toJPEG(options?.quality ?? 86).toString('base64'), scaleY: (height + footer - 1) / (height - 1) }
 }
 
 export function numberRegions(pixels, width, height, outline = false) {

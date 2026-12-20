@@ -93,8 +93,22 @@ irm https://raw.githubusercontent.com/Valen-Team/open-skydive/main/scripts/insta
 | **OpenRouter** | v0.6.2 与源码 | `OPENROUTER_API_KEY` | 截图与上下文发往 OpenRouter Chat Completions，语音留在本机 | 双脑同上，API 按量计费 |
 | **本机 Ollama / LM Studio** | v0.6.2 支持自动发现 | 本机视觉模型，Ollama 使用 `127.0.0.1:11434`，LM Studio 使用 `127.0.0.1:1234` | 只在本机处理时，请选用本地部署的模型和单脑模式，并关闭云端功能 | 远端双脑复核会把截图发给界面显示的复核方 |
 | **Codex 账号** | v0.6.2 与源码 | 通过官方 Codex CLI 登录 | 本机 `codex app-server` 将截图和任务上下文发往 Codex 服务。只读会话禁用外部工具、MCP、网页搜索和本地历史记录。 | 使用 Codex 账号额度。查看[设置和平台验证情况](docs/getting-started.zh-CN.md#model-setup) |
+| **Qwen Live** | 文字、麦克风或 Windows 模拟语音 | 在项目根目录的 `.env` 配置 `DASHSCOPE_API_KEY` | [按需向阿里云百炼发送输入、选区画面与工具结果](#qwen-live)，按量计费。 |
 | **Gemini Live** | v0.6.2 与源码，默认关闭 | `GEMINI_API_KEY`，可选 `GEMINI_LIVE_MODEL`（默认 `gemini-live-1`） | Google 接收实时麦克风音频。共享所选屏幕或选区需要另行确认。 | 纯语音不能操作桌面。共享画面后仍按当前设置核验和审批，可能产生 API 费用。 |
 | **自定义服务** | v0.6.2 与源码 | 服务地址（公网须 HTTPS，本机或私有 IP 可用明文 HTTP）、模型 ID、设置页面要求填写 API 密钥 | 截图与上下文发往你配置的服务端（Responses 或 Chat Completions） | 双脑同上，按所选服务计费 |
+
+<a id="qwen-live"></a>
+
+### 使用千问实时会话
+
+1. 在源码根目录的 `.env` 中填入 `DASHSCOPE_API_KEY`，重启应用。当前使用北京端点，默认模型为 `qwen3.8-omni-flash-realtime`。
+2. 如需控制桌面，在设置中选择桌面、显示器或工作区，输入方式选 **Qwen Live**，应用设置。此模式逐次审批，不需要另一个视觉模型。
+3. 打开 **连接 Live**，选择文字、麦克风或模拟语音，然后连接。文字和模拟语音使用主输入框，不打开麦克风。模拟语音由 Windows 本机合成，最多 300 个字符。
+4. 需要模型看屏时，另行勾选 **共享选区画面**。直接关闭设置即可下达指令。重新应用设置会断开会话。按 Esc 停止会话，也可在 Live 中中断当前指令。
+
+画面共享期间默认每秒采样一次，跳过不变画面。文字指令会重新采集最新画面，并附加静音音频以满足服务端要求。生成动作和等待审批时固定参考帧，动作成功后重新观察，单条指令最多连续调用 12 次工具。过期或无法匹配的画面不会用来执行输入。连接断开后需要手动重连并重新授权共享。
+
+可在 `.env` 通过 `LIVE_INPUT_MODE` 选择默认输入方式（`text`、`microphone`、`synthetic`），通过 `LIVE_AUDIO_OUTPUT=false` 关闭语音回复。`LIVE_VIDEO_FPS` 支持 1 或 2，宽高配置是上传上限。其他选项见 [.env.example](.env.example)。
 
 **桌面控制和隐私**
 

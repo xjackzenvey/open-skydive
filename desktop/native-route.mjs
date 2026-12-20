@@ -57,7 +57,10 @@ export async function verifyScreenGoal(plan, { goal, config, activity }, { frame
 }
 
 export function executionSettings(options, config, textVerifier = false, fastDecider = false, runtime) {
-  if (!['vision', 'local'].includes(options.mode)) throw Error('未知的后端')
+  if (options.mode === 'qwen-live') {
+    if (!config.qwenLive || !options.desktop) throw Error('千问实时模式需要配置密钥并选择桌面')
+    options = { ...options, askPolicy: 'always', quick: false, brain: 'single', localOcr: false }
+  } else if (!['vision', 'local'].includes(options.mode)) throw Error('未知的后端')
   const vision = options.mode === 'vision'
   const modelSlot = vision ? (options.modelSlot ?? defaultVisionSlot(config)) : 'primary'
   if (!planners.has(modelSlot)) throw Error('所选模型未配置，请检查设置')
