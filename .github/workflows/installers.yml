@@ -30,7 +30,7 @@ jobs:
           trap 'hdiutil detach "$mount"' EXIT
           ditto "$mount/Open Skydive.app" "$RUNNER_TEMP/Open Skydive.app"
           codesign --verify --strict --deep "$RUNNER_TEMP/Open Skydive.app"
-          lipo -verify_arch arm64 "$RUNNER_TEMP/Open Skydive.app/Contents/MacOS/Electron"
+          lipo "$RUNNER_TEMP/Open Skydive.app/Contents/MacOS/Electron" -verify_arch arm64
           pkgutil --expand out/*.pkg "$RUNNER_TEMP/pkg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
