@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Settings → Captions Walkthrough Fixture</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #f5f7fb;
+      color: #142235;
+      font: 15px/1.45 "Inter", system-ui, -apple-system, sans-serif;
+    }
+    body.high-contrast {
+      background: #0d1117;
+      color: #f8fafc;
+    }
+    header {
+      height: 64px;
+      background: #17345b;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 24px;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 18px;
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      transition: transform 0.1s linear;
+    }
+    button {
+      font: inherit;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      background: #fff;
+      color: #142235;
+      padding: 8px 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    header button {
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+      border-color: rgba(255, 255, 255, 0.28);
+    }
+    header button[aria-pressed="true"],
+    header button.primary {
+      background: #2563eb;
+      border-color: #60a5fa;
+    }
+    main {
+      max-width: 860px;
+      margin: 22px auto;
+      padding: 0 20px;
+      display: grid;
+      gap: 16px;
+    }
+    .card {
+      background: #fff;
+      border: 1px solid #d9e2ef;
+      border-radius: 12px;
+      padding: 18px 20px;
+    }
+    body.high-contrast .card {
+      background: #161b22;
+      border-color: #6e7681;
+    }
+    .stage {
+      position: relative;
+      height: 220px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #102542, #1e426c);
+      color: #fff;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 16px 18px;
+      overflow: hidden;
+    }
+    .ticker {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: #dbeafe;
+    }
+    .pulseDot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #38bdf8;
+    }
+    .captionOverlay {
+      align-self: center;
+      background: rgba(0, 0, 0, 0.78);
+      color: #fff;
+      padding: 6px 14px;
+      border-radius: 6px;
+      font-weight: 600;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 0;
+      border-bottom: 1px solid #e5edf7;
+    }
+    .row:last-child { border-bottom: 0; }
+    .switchBtn {
+      min-width: 96px;
+      background: #e2e8f0;
+      color: #1e293b;
+      border-color: #cbd5e1;
+    }
+    .switchBtn[aria-checked="true"] {
+      background: #0d8a55;
+      color: #fff;
+      border-color: #096c42;
+    }
+    .statusBar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #e8effa;
+      color: #17345b;
+    }
+    .pill.on {
+      background: #dff7eb;
+      color: #0d6840;
+    }
+    .fixtureControls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand" id="appTitle">Media Studio</div>
+    <nav class="nav" id="topNav">
+      <button type="button" id="playerTab" aria-pressed="true">Player</button>
+      <button type="button" id="settingsBtn" class="primary" aria-expanded="false">Settings</button>
+      <button type="button" id="helpTab" aria-pressed="false">Help</button>
+      <button type="button" id="quickCaptionsBtn">Quick Menu</button>
+    </nav>
+  </header>
+  <main>
+    <section id="playerView" class="card">
+      <div class="stage">
+        <div class="ticker">
+          <span class="pulseDot" id="animDot"></span>
+          <span id="animTicker">Stream ready · 00:00</span>
+        </div>
+        <div id="captionOverlay" class="captionOverlay" hidden>Live captions enabled</div>
+      </div>
+      <div class="statusBar" id="statusBanner" style="margin-top: 12px;">
+        <span class="pill" id="captionsBadge">Captions: Off</span>
+        <span class="pill" id="contrastBadge">High Contrast: Off</span>
+      </div>
+      <div class="fixtureControls">
+        <button type="button" id="toggleAnimBtn">Toggle Background Animation</button>
+        <button type="button" id="shiftLayoutBtn">Shift Control Positions</button>
+      </div>
+    </section>
+
+    <section id="settingsPanel" class="card" hidden>
+      <h2 id="settingsHeading" style="margin: 0 0 8px;">Settings</h2>
+      <div class="row" id="captionsRow">
+        <div>
+          <strong id="captionsLabel">Captions</strong>
+          <div id="captionsDesc" style="font-size: 13px; color: #52667a;">Show live subtitles during playback</div>
+        </div>
+        <button type="button" id="captionsToggle" class="switchBtn" role="switch" aria-checked="false">Off</button>
+      </div>
+      <div class="row" id="contrastRow">
+        <div>
+          <strong id="contrastLabel">High Contrast</strong>
+          <div id="contrastDesc" style="font-size: 13px; color: #52667a;">Increase text and border contrast</div>
+        </div>
+        <button type="button" id="contrastToggle" class="switchBtn" role="switch" aria-checked="false">Off</button>
+      </div>
+    </section>
+
+    <section id="helpView" class="card" hidden>
+      <h2 id="helpHeading" style="margin: 0 0 8px;">Help &amp; Shortcuts</h2>
+      <p id="helpBody" style="margin: 0 0 12px;">This unrelated panel hides playback controls and settings. Return to Player or open Settings to configure captions.</p>
+      <button type="button" id="backToPlayerBtn">Back to Player</button>
+    </section>
+  </main>
+  <script src="./captions-walkthrough.js"></script>
+</body>
+</html>

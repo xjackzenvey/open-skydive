@@ -149,8 +149,8 @@ test('takeover cancels a pending recheck even when the recognizer returns late',
   await pending
   assert.equal(session.state.phase, 'paused')
   await session.resume()
-  assert.equal(session.state.phase, 'idle')
-  assert.match(session.state.text, /点击已中断/)
+  assert.equal(session.state.phase, 'paused')
+  assert.match(session.state.text, /核验|确认/)
   assert.deepEqual(dispatched, [])
 })
 

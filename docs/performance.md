@@ -1,12 +1,67 @@
 # Open Skydive performance
 
+## 30-task public benchmark
+
+Run the [suite](../tools/benchmark-suite.mjs) with Node 24 after `npm ci`. To compare two builds, use the same script on the same host. The release tag predates the script. This example extracts the tag into a temporary directory and uses the current dependencies because the two lockfiles are identical.
+
+```sh
+baseline=$(mktemp -d)
+git diff --exit-code v0.6.2 HEAD -- package.json package-lock.json
+git archive v0.6.2 src desktop tools package.json | tar -x -C "$baseline"
+ln -s "$PWD/node_modules" "$baseline/node_modules"
+cp tools/benchmark-suite.mjs "$baseline/tools/"
+node "$baseline/tools/benchmark-suite.mjs" --out-json out/v0.6.2.json
+node tools/benchmark-suite.mjs --baseline out/v0.6.2.json --out-json out/bench.json --out-md out/bench.md
+```
+
+With no flags, the script prints Markdown. Add `--skip-speech` to both commands to omit speech timings. All 30 tasks still run against text, controlled observations or simulated inputs. Missing features count as `unsupported`. A failed task, duplicate input or action after cancellation makes the command exit with a nonzero status. See the [schema and comparison tests](../tests/benchmark-suite.test.mjs).
+
+### Same-machine macOS measurements
+
+Both runs used macOS 26.7.3 (25G342), Apple M2 (`arm64`), 16 GiB RAM, Node v24.2.0 and the 134 MB local Zipformer pack. The project pins Electron 45.7.0. The comparison uses the **v0.6.2 release tag** (`359eb29`) and the **source tree after [#165](https://github.com/Valen-Team/open-skydive/pull/165)** (`9e99be9`). The later development commit `1018685` already includes the NVIDIA NIM preset.
+
+| Category | Tasks | v0.6.2 passed | After #165 passed | Evidence |
+| --- | ---: | ---: | ---: | --- |
+| Local short voice commands | 5 | 5 | 5 | 4 controlled fixtures, 1 simulated protocol |
+| Control numbers and duplicate names | 5 | 0 | 5 | 5 simulated protocols |
+| Single-step visual or control grounding | 5 | 3 | 5 | 1 controlled fixture, 4 simulated protocols |
+| Pauses, self-repair and cancellation | 5 | 5 | 5 | 3 controlled fixtures, 2 simulated protocols |
+| Multi-step tasks and workflow replay | 6 | 3 | 6 | 6 simulated protocols |
+| Guided walkthroughs and background search | 4 | 0 | 4 | 2 controlled fixtures, 2 simulated protocols |
+| **Total** | **30** | **16** | **30** | **0 failures in either run. Only v0.6.2 had unsupported tasks (14).** |
+
+The `controlled_fixture` results were 8/10 and 10/10. The `simulated_protocol` results were 8/20 and 20/20. The source run includes all three saved workflow cases covering sanitization, parameter substitution and confirmation before sending under Turbo. Neither run counts any `real_device` or `external_service` tasks. These totals measure automated coverage. Real desktop success rates remain unmeasured.
+
+| Timing (ms) | Source | Samples per build | v0.6.2 P50 / P95 | After #165 P50 / P95 |
+| --- | --- | ---: | ---: | ---: |
+| First local command plan | `controlled_fixture` | 1 | 0.77 / 0.77 | 1.87 / 1.87 |
+| Speech cold start (ONNX load) | `real_device` | 1 | 1499.83 / 1499.83 | 1730.67 / 1730.67 |
+| Speech warm start (stream reset) | `real_device` | 9 | 0.40 / 0.45 | 0.37 / 0.63 |
+| End of synthetic audio to first correct local proposal | `controlled_fixture` | 3 | 110.18 / 128.78 | 115.49 / 125.17 |
+| Pointer borrow and return | `simulated_protocol` | 15 | 17.19 / 17.44 | 17.17 / 17.60 |
+| Esc or stop from the review state | `simulated_protocol` | 15 | 0.11 / 0.29 | 0.18 / 0.31 |
+
+Each run averaged **0.5 confirmations** across two simulated sequences, with **0 duplicate inputs** and **0 post-cancel actions**. The speech fixture feeds macOS `say` audio for “向下滚动”, “scroll down” and “向上滚动” into the local recognizer. The first plan is timed before speech trials, excluding OS dialogs and reading time. A single sample gives no estimate of timing variability. The comparator suppresses latency deltas when OS, CPU, architecture or RAM metadata is missing or differs, when evidence sources differ, or when the older cold-start timer measured stream setup.
+
+### Issue `#144`–`#148` verification & pending evidence matrix
+
+| Issue | Capability (v0.7.0) | Verified evidence (automated / fixture / same-host) | Pending real-device verification |
+| --- | --- | --- | --- |
+| **`#144`** | Windows UI Automation (UIA) read-only control collector & Single vision integration | Automated unit & protocol tests for COM/UIA property filtering, password redaction, protected rects, 150 ms budget, cloaked/occluded window checks, and strict separation from `ValuePattern`/`TextPattern` (`simulated_protocol`). | **Pending real-device verification:** Physical Windows 10/11 x64 desktop across native Win32, UWP, Chromium/Electron apps, high-DPI multi-monitor setups, and UAC/elevated-window boundaries. |
+| **`#145`** | Optional local multilingual speech pack (`198 MB` MIT Whisper Base + `644 KB` Silero VAD for `bn`, `hi`, `auto`) | Automated pack catalog, SHA-256 verification, atomic install/rollback, offline `.tar.bz2` + `silero_vad.onnx` import, and language-to-engine routing tests (`simulated_protocol` / `controlled_fixture`). Unlike the default streaming `zh-en` Zipformer pack, Whisper Base uses **VAD-segmented offline decoding** (`streaming: false`, no speculative streaming lookahead). As a compact `74M` model, Bengali (`bn`), Hindi (`hi`) and code-switched speech may output phonetic spelling variations or Latin romanization, while deterministic offline `bn`/`hi` shortcuts match Bengali/Devanagari Unicode script phrases. | **Pending real-device verification:** Live microphone WER and P50/P95 latency for Bengali (`বাংলা`), Hindi (`हिन्दी`) and code-switched utterances across real macOS, Windows and Linux hardware. |
+| **`#146`** | Linux AT-SPI runtime wiring to Single vision | Automated unit & protocol tests for AT-SPI collector lifecycle, budget enforcement, password/sensitive field redaction, and local-read vs model-share isolation (`simulated_protocol`). | **Pending real-device verification:** Physical Linux x64 X11 and GNOME/KDE Wayland desktops across GTK, Qt, Firefox and Chromium apps with `AT-SPI` bus enabled. |
+| **`#147`** | Experimental isolated background browser search | Automated unit, protocol and local loopback fixture checks for per-request domain/query approval, signed-out isolation, zero focus/clipboard impact, CAPTCHA/login/POST/download/redirect blocking, and no foreground fallback (`controlled_fixture` / `simulated_protocol`). | **Pending real-device verification:** Packaged macOS/Windows/Linux desktop sessions running against live public HTTPS websites under real network latency and anti-bot challenges. |
+| **`#148`** | Multi-step guided walkthroughs verifying visible progress in `Guide only` | Automated state-machine, zero-input guard, pause/**Resume guide**, scope-change stop, and controlled HTML fixture walkthrough checks (`controlled_fixture`). | **Pending real-device verification:** Real third-party desktop applications with live vision model providers (OpenAI, DeepSeek, Gemini, Anthropic, Codex) and spontaneous human pacing. |
+
+Additional items currently **Pending real-device verification**: live paid cloud endpoints for **OpenAI Realtime** (`wss://api.openai.com/v1/realtime`), **Gemini Live**, and cross-app end-to-end confirmation counts under **Smart** / **Turbo** on physical macOS, Windows, and Linux desktops.
+
 ## Desktop workflows in v0.6.2
 
 The benchmarks below describe the builds and environments used for each run. The current desktop features have separate verification limits.
 
 | Capability | Runtime mechanism | Real-machine measurement status |
 | --- | --- | --- |
-| **Approval** | [Approval tiers](getting-started.md#approval) apply to desktop vision. `always` prompts for clicks, drags, typing and key presses. `smart` allows verified low-risk steps. Dual automatic clicks also need an independent location match and a low-risk verdict. `turbo` lasts one Single session. Sensitive actions still require confirmation in every tier. | Unit and session tests cover decisions. Cross-app confirmation counts remain unmeasured. |
+| **Approval** | [Approval tiers](getting-started.md#approval) apply to desktop vision. `always` prompts for clicks, drags, typing and key presses. `smart` allows verified low-risk steps. Dual automatic clicks also need an independent location match and a low-risk verdict. `turbo` lasts one session in Single or in Dual with a fast risk verifier. Sensitive actions still require confirmation in every tier. | Unit and session tests cover decisions. Cross-app confirmation counts remain unmeasured. |
 | **Virtual pointer and display selection** | On macOS, Windows and X11, the overlay shows the target. Clicks recheck focus, display and takeover before moving the system pointer. User input cancels its return. Drags, scrolls and hovers use native paths. | Pointer displacement time and click latency percentiles are unmeasured. Earlier X11 tests predate cursor return. |
 | **Local speech and offline playback** | Warmup preloads an installed recognizer without opening the mic. Optional offline prompts use `say`, SAPI, `spd-say` or `espeak-ng`. Speaker mode pauses mic input. Headphone mode allows voice interruption. | Warmup savings and time to silence on real hardware are unmeasured. `SKYDIVE_TIMINGS=1` logs `ttsStop`. |
 | **Gemini Vision and Codex CLI** | Gemini Vision defaults to `gemini-2.5-flash`. Codex uses a read-only local CLI to send images and task context to the Codex service, with streaming previews and AX disabled. | No comparative latency measurements. The Codex CLI check covered macOS with `codex-cli 0.172.0`. Windows and Linux remain unverified. |

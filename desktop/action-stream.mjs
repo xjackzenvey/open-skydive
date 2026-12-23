@@ -1,4 +1,4 @@
-import { axTarget, delay, modelAction, visibleOnly } from '../src/actions.mjs'
+import { axTarget, delay, isMetadataAction, modelAction, visibleOnly } from '../src/actions.mjs'
 
 export class StreamError extends Error {
   constructor(message = '模型流式响应无效', options = {}) {
@@ -14,17 +14,19 @@ function invalid(options) {
 
 const openPlain = /^\s*\{\s*"actions"\s*:\s*\[\s*$/
 const openFenced = /^\s*```(?:json(?=\s))?\s*\{\s*"actions"\s*:\s*\[\s*$/i
-const closePlain = /^\s*\]\s*\}\s*$/
-const closeFenced = /^\s*\]\s*\}\s*```\s*$/
+// A few providers add a note after the array. Keep the allowlist small,
+// require JSON strings and never permit a second actions key or tool call.
+const closePlain = /^\s*\]\s*(?:,\s*"(?:note|expectedEffect)"\s*:\s*"(?:[^"\\]|\\.)*"\s*)*\}\s*$/
 
 // Scan the canonical {"actions":[...]} envelope once, allowing an optional
 // matching markdown JSON fence. Only a closed object is a preview candidate.
 // parseResult still validates the entire final plan.
-function candidates(signal, notify, controls, ax) {
+function candidates(signal, notify, controls, ax, mapCanvas) {
   let text = '',
     start = 0,
     end = 0,
     depth = 0,
+    objects = 0,
     count = 0
   let quoted = false,
     escaped = false,
@@ -49,8 +51,8 @@ function candidates(signal, notify, controls, ax) {
           depth++
           if (depth !== 2) continue
           const prefix = text.slice(end, i)
-          if (finished || count >= 8) invalid()
-          if (count) {
+          if (objects >= 8) invalid()
+          if (objects) {
             if (!/^\s*,\s*$/.test(prefix)) invalid()
           } else if (openPlain.test(prefix)) {
             fenced = false
@@ -59,6 +61,7 @@ function candidates(signal, notify, controls, ax) {
           } else {
             invalid()
           }
+          objects++
           start = i
         }
         if (c !== '}') continue
@@ -71,9 +74,11 @@ function candidates(signal, notify, controls, ax) {
         } catch {
           invalid()
         }
+        if (isMetadataAction(raw)) continue
+        if (finished) invalid()
         let candidate
         try {
-          candidate = modelAction(raw, controls, ax)
+          candidate = modelAction(raw, controls, ax, mapCanvas)
         } catch (e) {
           throw new StreamError(e?.message || '模型流式响应无效')
         }
@@ -93,7 +98,8 @@ function candidates(signal, notify, controls, ax) {
       }
     },
     complete() {
-      if (!count || !(fenced ? closeFenced : closePlain).test(text.slice(end))) invalid()
+      const tail = text.slice(end).trimEnd()
+      if (!count || (fenced && !tail.endsWith('```')) || !closePlain.test(fenced ? tail.slice(0, -3) : tail)) invalid()
       return text
     },
   }
@@ -296,8 +302,8 @@ function gemini(plan) {
   }
 }
 
-function completion(signal, notify, { protocol, resolveTag, controls, ax }) {
-  const plan = resolveTag ? singleTag(signal, notify, resolveTag) : candidates(signal, notify, controls, ax)
+function completion(signal, notify, { protocol, resolveTag, controls, ax, mapCanvas }) {
+  const plan = resolveTag ? singleTag(signal, notify, resolveTag) : candidates(signal, notify, controls, ax, mapCanvas)
   const handle =
     protocol === 'responses'
       ? responses(plan)
@@ -308,7 +314,7 @@ function completion(signal, notify, { protocol, resolveTag, controls, ax }) {
           : null
   const delivered = new Map()
   let previous, streamId, finish, usage
-  return (payload, id) => {
+  const consume = (payload, id) => {
     signal.throwIfAborted()
     if (id) {
       // SSE event IDs, when supplied, identify chunks. The completion ID in
@@ -331,22 +337,37 @@ function completion(signal, notify, { protocol, resolveTag, controls, ax }) {
     }
     const event = JSON.parse(payload)
     if (event.error || !Array.isArray(event.choices)) invalid()
-    if (event.id != null) {
+    if (event.id != null && (protocol !== 'chat' || event.id !== '')) {
       streamId ??= event.id
       if (event.id !== streamId) invalid()
     }
     if (event.usage) usage = event.usage
-    if (finish && !event.choices.length && event.usage) return
+    if (!event.choices.length && (protocol === 'chat' || (finish && event.usage))) return
     if (finish || event.choices.length !== 1) invalid()
     const { delta, finish_reason, index = 0 } = event.choices[0]
     if (index !== 0 || delta?.tool_calls || delta?.function_call || delta?.refusal) invalid()
-    finish = protocol === 'chat' && finish_reason === 'end_turn' ? 'stop' : finish_reason
+    const rawFinish =
+      protocol === 'chat' && typeof finish_reason === 'string'
+        ? finish_reason.trim().toLowerCase() || null
+        : finish_reason
+    finish = protocol === 'chat' && rawFinish === 'end_turn' ? 'stop' : rawFinish
     if (finish != null && finish !== 'stop') invalid({ truncated: finish === 'length' })
     if (delta?.content != null) {
-      if (typeof delta.content !== 'string') invalid()
-      plan.append(delta.content)
+      if (typeof delta.content === 'string') {
+        plan.append(delta.content)
+      } else if (protocol === 'chat' && Array.isArray(delta.content)) {
+        if (delta.content.some((part) => part?.type !== 'text' || typeof part.text !== 'string')) invalid()
+        for (const part of delta.content) plan.append(part.text)
+      } else {
+        invalid()
+      }
     }
   }
+  consume.finish = () =>
+    protocol === 'chat' && finish === 'stop'
+      ? { choices: [{ finish_reason: finish, message: { content: plan.complete() } }], usage }
+      : null
+  return consume
 }
 
 // Each protocol has its own terminal event. A provider can also ignore
@@ -366,13 +387,31 @@ export async function readCompletion(response, signal, notify, options = {}) {
       id,
       data = [],
       trailingCR = false
+    const feedLine = (line) => {
+      if (!line) {
+        const result = data.length && consume(data.join('\n'), id)
+        if (result) return result
+        data = []
+        id = undefined
+      } else if (line.startsWith('data:')) data.push(line.slice(5).trimStart())
+      else if (line.startsWith('id:')) id = line.slice(3).trim()
+      else if (line.startsWith('event:') && line.slice(6).trim() === 'error') invalid()
+    }
     for (;;) {
       signal.throwIfAborted()
       const { value, done } = await reader.read()
       signal.throwIfAborted()
       if (done) {
-        if (consume) invalid()
-        return JSON.parse(pending + decoder.decode())
+        const tail = pending + decoder.decode()
+        if (!consume) return JSON.parse(tail)
+        if (tail) feedLine(tail)
+        if (data.length) {
+          const result = consume(data.join('\n'), id)
+          if (result) return result
+        }
+        const final = consume.finish?.()
+        if (final) return final
+        invalid()
       }
       bytes += value.byteLength
       if (bytes > (sse ? 2 * 1024 * 1024 : 256 * 1024)) invalid()
@@ -391,14 +430,8 @@ export async function readCompletion(response, signal, notify, options = {}) {
       const lines = (pending + chunk).split(/\r\n|\r|\n/)
       pending = lines.pop()
       for (const line of lines) {
-        if (!line) {
-          const result = data.length && consume(data.join('\n'), id)
-          if (result) return result
-          data = []
-          id = undefined
-        } else if (line.startsWith('data:')) data.push(line.slice(5).trimStart())
-        else if (line.startsWith('id:')) id = line.slice(3).trim()
-        else if (line.startsWith('event:') && line.slice(6).trim() === 'error') invalid()
+        const result = feedLine(line)
+        if (result) return result
       }
     }
   } finally {
@@ -462,7 +495,7 @@ export async function requestPlan(
   task,
   signal,
   send,
-  { protocol, resolveTag, prepare, buffered, optionalParams } = {},
+  { protocol, resolveTag, prepare, buffered, optionalParams, mapCanvas } = {},
 ) {
   // A short ID is meaningful only in the observation that started this request.
   // Keep it across streaming, transport fallback and final JSON parsing.
@@ -539,7 +572,7 @@ export async function requestPlan(
         return { res }
       }
       const data = stream
-        ? await readCompletion(res, signal, notify, { protocol, resolveTag, controls: task.controls, ax: axContext })
+        ? await readCompletion(res, signal, notify, { protocol, resolveTag, controls: task.controls, ax: axContext, mapCanvas })
         : await res.json()
       signal.throwIfAborted()
       finish(data?.usage ?? geminiUsage(data?.usageMetadata))

@@ -18,11 +18,17 @@ try {
 } finally { $s.Dispose() }
 `
 
-export function synthesize(text, signal) {
-  if (process.platform !== 'win32' || text.length > 300) throw Error('模拟语音仅支持 Windows，最多 300 个字符')
+// Production input mode for Windows users who want to send a spoken command
+// without opening a microphone. The audio stays in memory until transmission.
+export function synthesize(
+  text,
+  signal,
+  { platform = process.platform, systemRoot = process.env.SystemRoot, launch = spawn } = {},
+) {
+  if (platform !== 'win32' || text.length > 300) throw Error('模拟语音仅支持 Windows，最多 300 个字符')
   return new Promise((resolve, reject) => {
-    const exe = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    const child = spawn(
+    const exe = join(systemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const child = launch(
       exe,
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
       {

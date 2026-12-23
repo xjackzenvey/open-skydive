@@ -17,6 +17,7 @@ import {
 } from './actions.mjs'
 import {
   assessSafetyFloor,
+  canUseTurboSend,
   evaluateApproval,
   isEditableLabel,
   isEditableRole,
@@ -26,12 +27,17 @@ import {
   isValidAskPolicy,
   needsDraftReview,
 } from './safety-floor.mjs'
+import { containsSecretOrSensitive, isSameFocusOwner } from './workflows.mjs'
 import { PlanningTurn, StalePlan, untilAbort } from './planning-turn.mjs'
+import { changeIntent, explain, localReply, progressOf, questionKind } from './paused-questions.mjs'
 import { Activity } from './activity.mjs'
 import { browserAddress, quickPlan, withdrawnAddress } from './fast.mjs'
-import { planLocal, withdrawn } from './local.mjs'
+import { normalizeBackgroundSearchRequest, parseBackgroundSearchRequest } from './background-browser.mjs'
+import { planLocal, withdrawnCommand as withdrawn } from './local.mjs'
 
 export const COUNTDOWN_MS = 2500
+export const REVISION_WAIT_MS = 10_000
+export const MAX_CARRIED_HISTORY = 24
 export const ROUNDS_PER_CHECKPOINT = 20
 export const MAX_ROUNDS = 60
 export const STEPS_PER_CHECKPOINT = 60
@@ -80,6 +86,7 @@ export const defaults = Object.freeze({
   displayId: null,
   region: null,
   moveTakeover: false,
+  backgroundBrowser: false,
 })
 
 const clicks = new Set(['click', 'doubleClick', 'rightClick'])
@@ -194,17 +201,55 @@ function repeatedClickFeedback(task, a, config) {
   return hint + ' Otherwise choose a different control or use keyboard navigation.'
 }
 
-function goalCorrection(text) {
+export function goalCorrection(text) {
   const marked =
-    /^(?:改口\s*[:：,，。]?\s*|revise\s*[:：]\s*|revise the current task\b\s*[:：,]?\s*)([\s\S]*)$/i.exec(text)
+    /^(?:改口\s*[:：,，。…]*\s*|(?:revise|modificar)\s*[:：]\s*|revise the current task\b\s*[:：,]?\s*)([\s\S]*)$/i.exec(text)
   if (marked) return marked[1].trim()
+  const cueEn =
+    /^(?:(?:wait|hold on)\s*[,，.…!！]*\s*)?(?:no\s*[,，.…]+\s*actually|actually|instead|change\s+(?:that|it)\s+to|switch\s+(?:that|it\s+)?to|make\s+(?:that|it))\b[\s,，:：.…—-]*([\s\S]*)$/i.exec(
+      text,
+    )
+  if (cueEn) return cueEn[1].trim()
+  if (
+    /^(?:no\s*[,，.…]*\s*)?(?:use|choose|select|pick|click|leave|keep)\b[\s\S]*\binstead\b[\s\S]*$/i.test(text) ||
+    /^no\s*[,，.…]+\s*(?:use|choose|select|pick|click|change|switch|leave|keep)\b[\s\S]*$/i.test(text)
+  )
+    return text
+  const cueZh =
+    /^(?:(?:等等|等一下|慢着)\s*[,，.…!！]*\s*)?(?:不对|不是|其实|换一下|改一下)(?:[,，:：.…—\s]+([\s\S]*)|$)/.exec(
+      text,
+    )
+  if (cueZh) return (cueZh[1] ?? '').trim()
   if (
     /^(?:只改|只把|改[到成为])/.test(text) &&
-    /[,，。；;]\s*[^,，。；;“”「」"\n]*(?:照旧|不变)(?=[,，。；;.!！\s]|$)/.test(
+    /[,，。；;]\s*[^,，。；;“”「」"\n]*(?:照旧|不变|别动|不要动)(?=[,，。；;.!！\s]|$)/.test(
       text.replace(/"[^"]*"|“[^”]*”|「[^」]*」/g, '""'),
     )
   )
     return text
+}
+
+function canReviseTask(task) {
+  return task && !task.local && !task.external && !task.workflow && !task.backgroundBrowser && !task.live
+}
+
+export const newTask = /^(?:new task|新任务)\s*[:：]\s*(.+)$/i
+
+function followUpKind(text) {
+  // "Actually, what have you done?" is still a question. A bare
+  // correction marker must reach the existing wait-for-revision path.
+  const payload = goalCorrection(text) ?? newTask.exec(text)?.[1] ?? text
+  if (!payload) return
+  const question = questionKind(payload)
+  if (question && question !== 'clarify') return question
+  if (payload !== text && /^no$/i.test(payload)) return 'clarify'
+  const intent = changeIntent(payload)
+  if (!intent) return 'pause'
+  // Leading “do” normally starts a question. A separate imperative
+  // after “do not send” still supplies an edit with the full constraint.
+  if (/^do not send\b/i.test(payload) && !/[?？]/.test(payload) && /^(?:save|keep|leave)\b/i.test(intent))
+    return questionKind(intent)
+  return question
 }
 
 function modelGoal(goal, revisions) {
@@ -251,7 +296,8 @@ function claimedAction(goal, answer) {
 function checkModelStep(task, a, config) {
   if (a.name === 'done') {
     const acted = task.history.some(isInput)
-    if (acted && (task.before == null || task.frame == null || task.before === task.frame))
+    if (acted && !task.recoveredVerified &&
+        (task.before == null || task.frame == null || task.before === task.frame))
       throw Error('未观察到界面变化，无法确认操作结果，请检查屏幕')
     if (
       config.desktop &&
@@ -423,7 +469,8 @@ const staleMessages = {
 function liveErrorOutcome(task, error, dryRun = false) {
   const msg = error?.message || '操作中断'
   const executedActions = task.history.slice()
-  const acted = !dryRun && task.history.some(isInput)
+  // A driver can fail partway through a multi-chunk input, before history is updated.
+  const acted = !dryRun && (task.inputInFlight || task.history.some(isInput))
   // Once at least one real input was already dispatched to the OS, any
   // subsequent verification failure, focus switch or error MUST report
   // status="unknown" with executed=true so the model never retries blindly.
@@ -478,10 +525,12 @@ async function modelPlan(host, task, config, memory, signal, { focus, inputHeld,
   let adaptive = false
   let unchangedTurn = false
   if (focus === undefined && config.desktop && !config.guide) focus = host.focusToken?.()
-  if (rounds === 1) {
-    if (revisions && (focus === null || focus !== task.revisionTarget))
+  if (revisions && !task.revisionTargetVerified) {
+    if (focus === null || focus !== task.revisionTarget)
       throw Error('请在原窗口修改进行中的任务，或输入完整要求')
-    if (config.reviseGoal) task.revisionTarget = focus
+    task.revisionTargetVerified = true
+  } else if (rounds === 1 && config.reviseGoal) {
+    task.revisionTarget = focus
   }
   const turn = task.turn
   task.evidence = undefined
@@ -521,6 +570,7 @@ async function modelPlan(host, task, config, memory, signal, { focus, inputHeld,
     voice,
     flow: task.flow,
     ...(task.live && { live: task.live }),
+    ...(task.unresolvedInput && { unresolvedInput: task.unresolvedInput }),
     inputAt: task.inputAt,
     priorEvidence: task.priorEvidence,
     ...(task.validationFeedback && { validationFeedback: task.validationFeedback }),
@@ -643,6 +693,84 @@ async function modelPlan(host, task, config, memory, signal, { focus, inputHeld,
   return next
 }
 
+function findCanvasTargetAt(a, anchors) {
+  if (!anchors || a.x == null || a.y == null) return ''
+  let best = ''
+  let bestDist = 45
+  for (const [key, pos] of Object.entries(anchors)) {
+    if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) continue
+    const d = Math.hypot(a.x - pos.x, a.y - pos.y)
+    if (d <= bestDist) {
+      bestDist = d
+      best = key
+    }
+  }
+  return best
+}
+
+function buildRecordedStep(a, approvalContext, cfg, host) {
+  const target =
+    approvalContext.axBinding?.name ||
+    approvalContext.axCandidate?.name ||
+    approvalContext.observedLabel ||
+    approvalContext.ocrTarget ||
+    approvalContext.axFocusedControl?.name ||
+    approvalContext.verifiedTarget?.label ||
+    ''
+  const role =
+    approvalContext.axBinding?.role ||
+    approvalContext.axCandidate?.role ||
+    approvalContext.axFocusedControl?.role ||
+    approvalContext.verifiedTarget?.role ||
+    ''
+  const subrole =
+    approvalContext.axBinding?.subrole ||
+    approvalContext.axFocusedControl?.subrole ||
+    approvalContext.verifiedTarget?.subrole ||
+    ''
+  const context =
+    approvalContext.axBinding?.context ||
+    approvalContext.axCandidate?.context ||
+    approvalContext.axFocusedControl?.context ||
+    ''
+  const sensitive = Boolean(
+    approvalContext.sensitiveFocused ||
+      approvalContext.protectedHit ||
+      isSensitiveRole(role, subrole) ||
+      isSensitiveLabel(target) ||
+      isSensitiveLabel(context) ||
+      (a.name === 'type' && containsSecretOrSensitive(a.text)) ||
+      (a.messageReview &&
+        (containsSecretOrSensitive(a.messageReview.text) ||
+          containsSecretOrSensitive(a.messageReview.recipient) ||
+          isSensitiveLabel(a.messageReview.recipient))),
+  )
+  // Never retain secret/password text or protected coordinates even in memory.
+  if (sensitive) return { name: a.name, sensitiveFocused: true }
+  const canvasTarget = !cfg.desktop ? findCanvasTargetAt(a, host.anchors?.()) : ''
+  return {
+    name: a.name,
+    ...(target ? { target } : canvasTarget ? { target: canvasTarget } : {}),
+    ...(role ? { role } : {}),
+    ...(context ? { context } : {}),
+    ...(canvasTarget ? { canvasTarget } : {}),
+    ...(a.expectedEffect ? { expectedEffect: a.expectedEffect } : {}),
+    ...(a.x != null && a.y != null ? { relativePos: { x: a.x, y: a.y } } : {}),
+    ...(a.x2 != null && a.y2 != null ? { relativeEnd: { x: a.x2, y: a.y2 } } : {}),
+    ...(a.text !== undefined ? { text: a.text } : {}),
+    ...(a.key !== undefined ? { key: a.key } : {}),
+    ...(a.dy !== undefined ? { dy: a.dy } : {}),
+    ...(a.dx !== undefined ? { dx: a.dx } : {}),
+    ...(a.ms !== undefined ? { ms: a.ms } : {}),
+    ...(a.color !== undefined ? { color: a.color } : {}),
+    ...(a.shape !== undefined ? { shape: a.shape } : {}),
+    ...(a.width !== undefined ? { width: a.width } : {}),
+    ...(a.height !== undefined ? { height: a.height } : {}),
+    ...(a.label !== undefined ? { label: a.label } : {}),
+    ...(a.messageReview ? { messageReview: { ...a.messageReview } } : {}),
+  }
+}
+
 // One owner of the actuator at a time. Every await that can outlive its request
 // is followed by an abort check, even for providers that ignore cancellation.
 export class Session {
@@ -651,6 +779,8 @@ export class Session {
     publish,
     {
       countdownMs = COUNTDOWN_MS,
+      revisionWaitMs = REVISION_WAIT_MS,
+      answerTimeoutMs = 5000,
       roundsPerCheckpoint = ROUNDS_PER_CHECKPOINT,
       maxRounds = MAX_ROUNDS,
       stepsPerCheckpoint = STEPS_PER_CHECKPOINT,
@@ -660,6 +790,8 @@ export class Session {
     this.host = host
     this.publish = publish
     this.countdownMs = countdownMs
+    this.revisionWaitMs = revisionWaitMs
+    this.answerTimeoutMs = answerTimeoutMs
     this.roundsPerCheckpoint = roundsPerCheckpoint
     this.maxRounds = maxRounds
     this.stepsPerCheckpoint = stepsPerCheckpoint
@@ -667,11 +799,16 @@ export class Session {
     this.config = { ...defaults }
     this.state = { phase: 'idle', text: '', step: 0 }
     this.memory = []
+    this.lastCompletedTask = null
     this.seq = 0
     this.escAt = -Infinity
   }
 
   observeFocus(focus) {
+    if (this.lastFocus !== undefined && focus !== this.lastFocus) {
+      this.host.invalidateControlNumbers?.('focus_changed')
+    }
+    this.lastFocus = focus
     if (!this.task) return
     const prev = this.task.lastObservedFocus !== undefined ? this.task.lastObservedFocus : this.task.focus
     if (prev !== undefined && focus !== prev) {
@@ -680,6 +817,15 @@ export class Session {
     }
     this.task.lastObservedFocus = focus
     if (this.task.approvedFocus != null && this.task.approvedFocus !== focus) this.#setApprovedFocus()
+  }
+
+  #revisionTimer = null
+
+  #clearRevisionTimer() {
+    if (this.#revisionTimer) {
+      clearTimeout(this.#revisionTimer)
+      this.#revisionTimer = null
+    }
   }
 
   // Approval can change between phase updates. Publish just the display name,
@@ -695,6 +841,8 @@ export class Session {
   }
 
   update(phase, text, extra = {}) {
+    if (phase === 'paused' && this.config.reviseGoal && canReviseTask(this.task) && !this.task.walkthrough)
+      extra.canRevise = true
     this.task?.activity.change(phase, extra.kind)
     if (this.task && ['done', 'error', 'idle'].includes(phase)) extra.report = this.task.activity.report()
     if (this.task?.approvedFocus != null && this.state.approvedApp) extra.approvedApp = this.state.approvedApp
@@ -702,8 +850,51 @@ export class Session {
     this.publish(this.state)
   }
 
+  // Shortcut and IPC requests must never replace a running task's approval UI.
+  async changeControlNumbers(action) {
+    if (this.task || this.approval) return { ok: false, reason: 'busy' }
+    const op = action === 'show' || action === 'hide' ? action : 'toggle'
+    const controller = new AbortController()
+    this.numberRequest?.abort()
+    this.numberRequest = controller
+    let result
+    try {
+      result = await this.host.controlNumbers(op, controller.signal)
+    } catch (error) {
+      result = { ok: false, message: error.message }
+    }
+    if (controller.signal.aborted) return { ok: false, reason: 'superseded' }
+    this.numberRequest = null
+    if (result.message && !this.task && !this.approval) {
+      this.update(result.ok ? 'done' : 'error', result.message)
+    }
+    return result
+  }
+
   interrupt(reason = 'cancelled') {
+    this.cancelAnswer()
+    this.numberRequest?.abort()
+    this.numberRequest = null
     if (this.task) {
+      if (reason !== 'takeover' || !this.task.inputInFlight) {
+        const token = this.task.interruptedInput?.token ?? this.task.inputRecoveryToken
+        if (token != null) this.host.releaseInputRecovery?.(token)
+        this.task.interruptedInput = null
+        this.task.inputRecoveryToken = null
+        this.task.inputRecoveryAuth = null
+      }
+      if (reason === 'takeover' && this.task.inputInFlight &&
+          this.task.dispatchedAction && !this.task.interruptedInput) {
+        this.task.interruptedInput = {
+          action: this.task.dispatchedAction,
+          progress: this.task.inputProgress ? { ...this.task.inputProgress } : null,
+          focus: this.task.dispatchedFocus,
+          token: this.task.inputRecoveryToken,
+          authorization: this.task.inputRecoveryAuth,
+          settled: this.task.dispatchedSettled === true,
+        }
+      }
+      if (this.task.localControlAction) this.host.invalidateControlNumbers?.(reason)
       if (this.task.live) {
         const acted = !this.config.dryRun && this.task.history.some(isInput)
         settleLiveTask(
@@ -712,7 +903,7 @@ export class Session {
             ? {
                 status: 'unknown',
                 reason: this.task.inputInFlight ? 'interrupted_in_flight' : 'interrupted_after_action',
-                executed: acted,
+                executed: Boolean(acted || this.task.inputInFlight),
                 verified: false,
                 uncertain: true,
                 executedActions: this.task.history.slice(),
@@ -735,9 +926,15 @@ export class Session {
     }
     this.approval?.clear?.()
     this.approval = null
+    this.#clearRevisionTimer()
     this.controller?.abort()
     this.controller = null
-    this.host.cancel?.()
+    if (this.voiceHold) {
+      this.voiceHold.wake()
+      this.voiceHold = null
+    }
+    if (this.task?.walkthrough) this.host.walkthrough?.cancel?.(reason)
+    this.host.cancel?.(reason)
   }
 
   stop(message = '已停止', reason = 'cancelled') {
@@ -750,10 +947,13 @@ export class Session {
   forget() {
     this.stop('已重置记忆', 'cancelled')
     this.memory.length = 0
+    this.lastCompletedTask = null
+    this.host.invalidateControlNumbers?.('reset')
     this.host.forget?.()
   }
 
   escape(now = performance.now()) {
+    this.host.invalidateControlNumbers?.('escape')
     if (now - this.escAt <= 1000 && now >= this.escAt) {
       this.escAt = -Infinity
       this.stop(undefined, 'escape')
@@ -766,18 +966,40 @@ export class Session {
 
   takeOver(reason = '已由你接管') {
     if (!this.controller || !this.task) return
+    const isWalkthrough = Boolean(this.task.walkthrough)
+    const prevWalkthrough = this.state.walkthrough
+    this.task.pausedDuring = this.state.phase
     this.interrupt('takeover')
+    if (isWalkthrough) {
+      this.update('paused', reason === '已由你接管' ? '引导教学已暂停，准备好后可继续' : reason, {
+        walkthrough: {
+          ...(prevWalkthrough ?? {}),
+          active: true,
+          status: 'paused',
+          paused: true,
+        },
+      })
+      return
+    }
     this.update('paused', reason)
   }
 
   holdVoiceInput(owner) {
     if (!this.controller || !this.task) return
+    // A new utterance invalidates a verified prefix, including a pending approval.
+    if (this.task.recovering) return this.takeOver('语音已中断输入恢复，请检查后继续')
     this.task.voiceEpoch = (this.task.voiceEpoch ?? 0) + 1
     const release = new AbortController()
     const previous = this.voiceHold
     const hold = (this.voiceHold = { task: this.task, owner, signal: release.signal, wake: () => release.abort() })
     // Rebind existing waiters to the new owner before retiring the old hold.
     previous?.wake()
+    // Native input can be awaiting activation, travel or a text chunk. Cancel
+    // that dispatch, not the task: the transcript still has to resolve the hold.
+    const dispatch = this.task.dispatch
+    if (dispatch && (!owner || dispatch.owner !== owner)) {
+      dispatch.controller.abort(Error('指令未确认，已暂停操作'))
+    }
     return () => {
       if (this.voiceHold === hold) this.voiceHold = null
       release.abort()
@@ -795,6 +1017,10 @@ export class Session {
 
   resume() {
     if (this.state.phase !== 'paused' || !this.task) return
+    this.cancelAnswer()
+    this.task.pausedDuring = undefined
+    if (this.task.awaitingRevision) return this.stop('修改未完成，请重新下令')
+    if (this.task.backgroundBrowser) return this.stop('后台检索已中断，请重新发起')
     if (this.task.external) return this.stop('外部操作已中断，请重新下令')
     if (this.task.live) return this.stop('实时语音操作已中断，请重新下令')
     if (this.task.flow?.closed && !this.task.flow.finalText)
@@ -807,24 +1033,146 @@ export class Session {
     // model's stale coordinates. Offline commands retain their pending steps.
     // We cannot know whether an interrupted input landed or changed focus.
     // Never replay it or continue typing into an uncertain target.
-    if (this.task.inputInFlight) {
-      if (clicks.has(this.task.inputInFlight)) return this.stop('点击已中断，请重新下令')
-      return this.stop('操作已中断，请重新下令')
+    if (this.task.interruptedInput || this.task.inputInFlight) {
+      return this.recoverInterruptedInput()
     }
     if (this.task.checkpoint) {
-      if (this.task.rounds >= this.task.roundLimit) {
+      if (Math.max(this.task.rounds, this.task.spentRounds ?? 0) >= this.task.roundLimit) {
         this.task.roundLimit = Math.min(this.maxRounds, this.task.roundLimit + this.roundsPerCheckpoint)
       }
-      if (this.task.history.length >= this.task.stepLimit) {
+      if (Math.max(this.task.history.length, this.task.spentSteps ?? 0) >= this.task.stepLimit) {
         this.task.stepLimit = Math.min(this.maxSteps, this.task.stepLimit + this.stepsPerCheckpoint)
       }
       this.task.checkpoint = null
+    }
+    if (this.task.walkthrough) {
+      this.task.resumed = true
+      return this.advance()
+    }
+    if (this.task.workflow) {
+      this.task.workflow.disambiguation = null
     }
     if (!this.task.local) this.task.pending = []
     return this.advance()
   }
 
-  review(id, accept) {
+  async recoverInterruptedInput() {
+    const task = this.task
+    if (!task || this.state.phase !== 'paused' || task.recovering) return
+    const interrupted = task.interruptedInput
+    if (!interrupted?.settled || !interrupted.action) {
+      this.update('paused', '原操作结果尚未确认，请检查后继续', { recovery: { status: 'uncertain' } })
+      return
+    }
+    if (interrupted.action.name !== 'type' || !interrupted.token ||
+        interrupted.authorization?.granted !== true || typeof this.host.checkInputRecovery !== 'function') {
+      this.update('paused', '无法核验原操作，请检查后停止并重新下令', { recovery: { status: 'uncertain' } })
+      return
+    }
+    task.recovering = true
+    const controller = (this.controller = new AbortController())
+    try {
+      const evidence = await untilAbort(
+        this.host.checkInputRecovery(interrupted, controller.signal),
+        controller.signal,
+      )
+      controller.signal.throwIfAborted()
+      if (this.task !== task || this.state.phase !== 'paused') return
+      if (evidence?.status === 'prefix' && Number.isInteger(evidence.prefixLength)) {
+        const chars = Array.from(interrupted.action.text)
+        const prefixLength = evidence.prefixLength
+        if (prefixLength <= 0 || prefixLength >= chars.length) {
+          this.update('paused', '输入前缀无法确认，请检查或接管', { recovery: { status: 'uncertain' } })
+          return
+        }
+        const suffix = chars.slice(prefixLength).join('')
+        await untilAbort(this.ask(
+          { name: 'type', text: suffix, review: '只补输经核验缺少的文字' },
+          controller.signal,
+          { required: true, countdownAllowed: false, recoveryApproval: true },
+        ), controller.signal)
+        controller.signal.throwIfAborted()
+        if (this.task !== task) return
+        const fresh = await untilAbort(this.host.checkInputRecovery(interrupted, controller.signal), controller.signal)
+        controller.signal.throwIfAborted()
+        if (fresh?.status !== 'prefix' || fresh.prefixLength !== prefixLength ||
+            (interrupted.focus != null && this.host.focusToken?.() !== interrupted.focus)) {
+          this.update('paused', '输入位置已变化，请检查或接管', { recovery: { status: 'uncertain' } })
+          return
+        }
+        interrupted.settled = false
+        try {
+          await this.host.perform(
+            { name: 'type', text: suffix },
+            { ...this.config },
+            controller.signal,
+            () => {
+              controller.signal.throwIfAborted()
+              if (this.task !== task || this.host.focusToken?.() !== interrupted.focus)
+                throw Error('输入目标已变化')
+            },
+          )
+        } finally {
+          interrupted.settled = true
+        }
+        controller.signal.throwIfAborted()
+        const after = await untilAbort(this.host.checkInputRecovery(interrupted, controller.signal), controller.signal)
+        controller.signal.throwIfAborted()
+        if (after?.status !== 'complete') {
+          this.update('paused', '补输结果尚未核实，请检查或接管', { recovery: { status: 'uncertain' } })
+          return
+        }
+      } else if (evidence?.status !== 'complete') {
+        this.update('paused', '原操作仍需人工核对', { recovery: { status: 'uncertain' } })
+        return
+      }
+      // The effect is visible. Retire the old action without dispatching it again.
+      task.history.push(interrupted.action)
+      task.spentSteps = (task.spentSteps ?? 0) + 1
+      task.recoveredVerified = true
+      task.previousSend = false
+      task.sensitiveDraft ||= needsDraftReview(interrupted.action.text) || needsDraftReview(justTypedDraft(task.history, true))
+      task.inputInFlight = null
+      task.inputProgress = null
+      if (interrupted.token != null) this.host.releaseInputRecovery?.(interrupted.token)
+      task.inputRecoveryToken = null
+      task.inputRecoveryAuth = null
+      task.interruptedInput = null
+      task.dispatchedAction = null
+      task.dispatchedFocus = null
+      // A fresh local plan would parse the original command and type it again.
+      // Never replay pending shortcuts or send actions after a takeover.
+      if (task.local && task.pending.some((step) => step.name !== 'done'))
+        return this.stop('输入已核验，后续操作请重新下令')
+      task.pending = task.local ? [{ name: 'done', text: '输入已核验' }] : []
+      task.turn?.abort()
+      task.turn = null
+      task.priorEvidence = null
+      task.evidence = null
+      task.frame = null
+      task.unchangedConsecutive = 0
+      this.controller = null
+      return this.advance()
+    } catch (error) {
+      if (!controller.signal.aborted && this.task === task)
+        this.update('paused', '核验失败，请检查或接管', { recovery: { status: 'uncertain' } })
+    } finally {
+      if (this.controller === controller) this.controller = null
+      task.recovering = false
+    }
+  }
+
+  resolveWorkflowDisambiguation(candidateId) {
+    const wf = this.task?.workflow
+    if (this.state.phase !== 'paused' || !wf?.disambiguation) return
+    const picked = wf.disambiguation.candidates.find((c) => c.id === candidateId)
+    if (!picked) throw Error('所选控件不在候选列表中')
+    wf.selectedCandidate = picked
+    wf.disambiguation = null
+    return this.resume()
+  }
+
+  review(id, accept, { verifyInput = false } = {}) {
     if (!this.approval || this.approval.id !== id) return
     if (!accept) {
       settleLiveTask(this.task, {
@@ -835,15 +1183,20 @@ export class Session {
       })
       return this.stop('已取消操作', 'user_rejected')
     }
-    const { resolve } = this.approval
+    const { resolve, verifyInputAvailable } = this.approval
     this.approval = null
-    resolve()
+    resolve({ verifyInput: verifyInputAvailable && verifyInput === true, approvalId: id })
   }
 
-  ask(a, signal, { grouped, required, messageReview, countdownAllowed = true, reviewReason = '' } = {}) {
+  ask(a, signal, { grouped, required, messageReview, backgroundApproval, recoveryApproval, countdownAllowed = true, reviewReason = '' } = {}) {
     return new Promise((resolve, reject) => {
       const id = ++this.seq
-      const countdownMs = !required && countdownAllowed && canCountdown(a, this.config) ? this.countdownMs : 0
+      const verifyInputAvailable = a.name === 'type' && this.config.desktop &&
+        !this.config.dryRun && !this.config.guide && !grouped && !recoveryApproval &&
+        !this.task?.live && !this.task?.external && !this.task?.workflow && !this.task?.flow &&
+        !messageReview && !this.task?.axContext?.sensitiveFocused && !containsSecretOrSensitive(a.text) && !needsDraftReview(a.text) &&
+        typeof this.host.captureInputRecovery === 'function'
+      const countdownMs = !verifyInputAvailable && !required && !backgroundApproval && countdownAllowed && canCountdown(a, this.config) ? this.countdownMs : 0
       let timer = null
       const clear = () => {
         if (timer) {
@@ -859,41 +1212,230 @@ export class Session {
       signal.addEventListener('abort', cancel, { once: true })
       this.approval = {
         id,
+        verifyInputAvailable,
         clear,
-        resolve() {
+        resolve(value) {
           clear()
           signal.removeEventListener('abort', cancel)
-          resolve()
+          resolve(value)
         },
       }
       if (countdownMs > 0) {
         timer = setTimeout(() => this.review(id, true), countdownMs)
       }
-      this.update('review', messageReview ? '确认发送消息' : describe(a), {
-        id, review: a.review || reviewReason || '', countdownMs, ...(grouped && { taskReview: true, kind: a.name }),
+      const title = backgroundApproval
+        ? '后台只读检索 · ' + backgroundApproval.domain
+        : messageReview
+          ? '确认发送消息'
+          : this.task?.localControlAction && a.note
+            ? describe(a) + ' · ' + a.note
+            : describe(a)
+      this.update('review', title, {
+        id,
+        review: a.review || reviewReason || '',
+        countdownMs,
+        ...(verifyInputAvailable && { verifyInputAvailable: true }),
+        ...(grouped && { taskReview: true, kind: a.name }),
         ...(messageReview && { messageReview }),
+        ...(backgroundApproval && { backgroundApproval }),
       })
     })
   }
 
+  #startBackgroundSearch(request, goal, { voice = false } = {}) {
+    this.scroll = null
+    if (!this.config.backgroundBrowser) {
+      this.update('error', '实验性后台浏览器检索未开启，请在设置中启用后再试。已停止，未回退到前台操作。', {
+        backgroundBrowser: { status: 'unavailable', reason: 'disabled', fallbackPrevented: true },
+      })
+      this.task = null
+      return
+    }
+    if (typeof this.host.backgroundSearch !== 'function') {
+      this.update('error', '当前环境不支持后台浏览器检索，已停止，未回退到前台操作。', {
+        backgroundBrowser: { status: 'unavailable', reason: 'unsupported', fallbackPrevented: true },
+      })
+      this.task = null
+      return
+    }
+    if (request?.error) {
+      this.update('error', request.error, {
+        backgroundBrowser: { status: 'blocked', reason: 'invalid_scope', fallbackPrevented: true },
+      })
+      this.task = null
+      return
+    }
+    this.task = {
+      activity: new Activity(),
+      goal: String(goal || `${request.domain} ${request.query}`).slice(0, 300),
+      voice: Boolean(voice),
+      history: [],
+      pending: [],
+      rounds: 0,
+      roundLimit: this.roundsPerCheckpoint,
+      stepLimit: this.stepsPerCheckpoint,
+      checkpoint: null,
+      local: true,
+      external: true,
+      backgroundBrowser: request,
+    }
+    return this.advance()
+  }
+
+  submitBackgroundSearch(input, options = {}) {
+    const prev = this.task
+    this.interrupt('superseded')
+    if (prev) this.remember(prev, '已被新指令打断')
+    const allowLoopbackHttp =
+      options?.allowLoopbackHttp !== undefined
+        ? options.allowLoopbackHttp === true
+        : Boolean(this.config.backgroundBrowserAllowLoopback)
+    const normalized = normalizeBackgroundSearchRequest(input, { allowLoopbackHttp })
+    return this.#startBackgroundSearch(
+      normalized,
+      normalized.error ? '' : `${normalized.domain} ${normalized.query}`,
+    )
+  }
+
+  isFollowUp(text) {
+    if (!this.task || typeof text !== 'string') return false
+    text = text.trim()
+    return this.state.phase === 'paused' || Boolean(followUpKind(text))
+  }
+
+  // A completed but discarded utterance may be a question like
+  // "Why did you stop?". It must never re-enter the command dispatcher.
+  answerDiscardedQuestion(text) {
+    if (!this.task || !text || text.length > 2500) return
+    const kind = followUpKind(text.trim())
+    if (['why', 'status', 'screen'].includes(kind)) return this.#answerPaused(kind, text)
+  }
+
+  #answer = null
+
+  cancelAnswer() {
+    this.#answer?.abort()
+    this.#answer = null
+  }
+
+  async #answerPaused(kind, text) {
+    this.takeOver()
+    const task = this.task
+    if (!task || this.state.phase !== 'paused') return
+    this.cancelAnswer()
+    // A question is not the missing half of a correction. Retire its timeout
+    // as well so a slow explanation cannot silently lose the paused task.
+    if (task.awaitingRevision && (kind !== 'clarify' || /[?？]$/.test(text))) {
+      this.#clearRevisionTimer()
+      task.awaitingRevision = false
+    }
+    const zh = /\p{Script=Han}/u.test(text)
+    const progress = progressOf(task, this.config.dryRun)
+    const show = (answer) => {
+      // Leave the pause (including checkpoint and workflow controls) intact.
+      const { awaitingRevision, ...state } = this.state
+      this.state = { ...state, text: answer, followUp: true }
+      if (task.awaitingRevision) this.state.awaitingRevision = true
+      this.publish(this.state)
+    }
+    if (kind !== 'why') return show(localReply(kind, progress, zh, this.state.canRevise))
+    const controller = (this.#answer = new AbortController())
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(this.answerTimeoutMs)])
+    const config = this.config
+    const { displayId, region } = config
+    let answer
+    try {
+      const provider = canReviseTask(task) && !task.walkthrough && !config.dryRun ? this.host.answerQuestion : undefined
+      answer = await untilAbort(explain(provider, progress, signal, zh), signal)
+      signal.throwIfAborted()
+    } catch {
+      answer = zh ? '暂时无法解释，任务仍已暂停。' : 'Explanation unavailable. The task is still paused.'
+    }
+    if (this.#answer !== controller) return
+    this.#answer = null
+    if (this.task !== task || this.state.phase !== 'paused' || this.config !== config) return
+    if (config.displayId === displayId && config.region === region) show(answer)
+  }
+
   submit(text, { voice = false, voiceActivity, flow, route, live } = {}) {
     text = text.trim()
-    if (!text || text.length > 2500) return this.stop('请输入 1 到 2500 个字符')
+    const paused = !live && this.task && this.state.phase === 'paused'
+    if (!text || text.length > 2500)
+      return paused ? this.#answerPaused('clarify', text) : this.stop('请输入 1 到 2500 个字符')
+    if (!live && /^(停止|停下|取消|stop|cancel)[。.!！]?$/i.test(text)) return this.stop()
+    if (paused && /^(继续|resume)[。.!！]?$/i.test(text)) return this.resume()
+    if (!live && this.task) {
+      const kind = followUpKind(text)
+      if (kind === 'pause') return this.takeOver()
+      if (kind) return this.#answerPaused(kind, text)
+    }
     if (
-      !live &&
-      (/^(停止|停下|取消|stop|cancel)[。.!！]?$/i.test(text) ||
-        (this.config.desktop && withdrawnAddress(text)) ||
+      !live && !paused &&
+      ((this.config.desktop && withdrawnAddress(text)) ||
         ((this.config.mode === 'local' || (voice && this.config.incremental)) && withdrawn(text)))
     )
       return this.stop()
-    if (!live && /^(继续|resume)[。.!！]?$/i.test(text) && this.state.phase === 'paused') return this.resume()
     const prev = this.task
-    const correction =
-      !live && this.config.reviseGoal ? (goalCorrection(text) ?? (route === 'revise' ? text : undefined)) : undefined
+    if (!live && prev?.walkthrough && this.host.walkthrough?.isPause?.(text)) {
+      return this.takeOver('引导教学已暂停，准备好后可继续')
+    }
+    const guide = !live && this.config.guide ? this.host.walkthrough : null
+    const guideRevision = guide && prev?.walkthrough
+      ? (guide.parseRevision?.(text) ?? (route === 'revise' ? text : null))
+      : null
+    const replacement = paused && newTask.exec(text)
+    const awaitingRevision = Boolean(!live && prev?.awaitingRevision && !replacement)
+    // A bare selection can complete a choice, but is ambiguous without one.
+    // Never restrict the vocabulary of an explicit revision or a new task.
+    if (awaitingRevision && !guideRevision && /^(?:[a-z]+|\p{Script=Han}{1,3})[.!。！]?$/iu.test(text) &&
+        !/(?:\b(?:choose|select|pick)\b|选择|选中)/i.test(prev.goal) && goalCorrection(text) === undefined)
+      return this.#answerPaused('clarify', text)
+    const draft = paused && /^(?:(?:leave|keep) (?:it|this) as a draft|(?:只|先)?(?:存为|保留为|保存为|留作)草稿)[。.!！]?$/i.test(text)
+    const correction = guideRevision ?? (
+      !live && this.config.reviseGoal
+        ? (goalCorrection(text) ?? (draft || (!paused && route === 'revise') || awaitingRevision ? text : undefined))
+        : undefined
+    )
+    if (paused && correction === undefined) {
+      // Only an explicit replacement may abandon a paused goal. In
+      // particular quoted controls and conversational fragments are inert.
+      if (replacement) text = replacement[1]
+      else return this.#answerPaused('clarify', text)
+    }
+    if (paused || (!live && prev && this.state.phase === 'review')) {
+      // Preserve constraints such as "日期范围别动" on an explicit
+      // revision, but never convert a withdrawn URL or draft into an action.
+      const request = correction ?? text
+      if (withdrawnAddress(request) || withdrawn(changeIntent(request))) return this.#answerPaused('clarify', text)
+    }
+    // A background lookup replaces a running foreground task, even on a spoken revision.
+    const bgGoal = correction || text
+    const bgRequest = !live && parseBackgroundSearchRequest(bgGoal, {
+      allowLoopbackHttp: Boolean(this.config.backgroundBrowserAllowLoopback),
+    })
     let goal = text
     let revisions
-    if (correction !== undefined) {
-      if (!correction || !prev || prev.local) return this.stop('请在原窗口修改进行中的任务，或输入完整要求')
+    if (correction !== undefined && !bgRequest) {
+      const canRevise = canReviseTask(prev)
+      if (!correction) {
+        if (!canRevise) return this.stop('请在原窗口修改进行中的任务，或输入完整要求')
+        this.interrupt('revise-wait')
+        prev.pending = []
+        prev.awaitingRevision = true
+        this.task = prev
+        this.update('paused', '请说出修改后的要求，或说“取消”停止', { awaitingRevision: true })
+        if (this.revisionWaitMs > 0) {
+          this.#revisionTimer = setTimeout(() => {
+            if (this.task === prev && prev.awaitingRevision) {
+              this.stop('修改已超时，已停止原任务', 'timeout')
+            }
+          }, this.revisionWaitMs)
+          this.#revisionTimer.unref?.()
+        }
+        return
+      }
+      if (!canRevise) return this.stop('请在原窗口修改进行中的任务，或输入完整要求')
+      prev.awaitingRevision = false
       goal = prev.goal
       revisions = [...(prev.revisions ?? []), correction]
       if (JSON.stringify(modelGoal(goal, revisions)).length > 2500)
@@ -903,6 +1445,14 @@ export class Session {
     if (prev && !revisions) this.remember(prev, '已被新指令打断')
     const previous = this.scroll
     this.scroll = null
+    if (bgRequest) {
+      flow?.cancel()
+      return this.#startBackgroundSearch(bgRequest, bgGoal, { voice })
+    }
+    // An explicit background query can itself contain "how to". Never capture
+    // a foreground frame for it, even when a guide is already running.
+    const walkthrough = Boolean(guideRevision || guide?.shouldStart?.(text, this.config))
+    if (walkthrough) flow?.cancel()
     // Direct URL commands are accepted only here, from a complete user request.
     // Model actions and MCP actions cannot dispatch browser launches.
     const navigation =
@@ -915,21 +1465,38 @@ export class Session {
       !flow?.started
         ? browserAddress(goal)
         : null
+    const carriedHistory = revisions ? prev.history.slice(-MAX_CARRIED_HISTORY) : []
+    const carriedSteps = revisions && prev.recordedSteps ? prev.recordedSteps.slice(-MAX_CARRIED_HISTORY) : []
+    const carriedSettled = revisions ? (prev.settledRounds ?? 0) : 0
+    const carriedRounds = revisions && prev.history.length > 0 ? prev.rounds : 0
+    const carriedSpentRounds = revisions ? (prev.spentRounds ?? prev.rounds ?? 0) : 0
+    const carriedSpentSteps = revisions ? (prev.spentSteps ?? prev.history.length) : 0
+    const unresolvedInput = revisions
+      ? (prev.inputInFlight ? String(prev.inputInFlight) : prev.unresolvedInput)
+      : undefined
     this.task = {
       activity: (voice && !revisions && !navigation && voiceActivity) || new Activity(),
       goal,
       revisions,
       revisionTarget: revisions ? prev.revisionTarget : undefined,
+      ...(revisions && { revisionTargetVerified: false }),
+      ...(revisions && prev.axLabels?.size ? { axLabels: new Set(prev.axLabels) } : {}),
+      ...(unresolvedInput && { unresolvedInput }),
       voice: Boolean(voice || live),
-      flow: revisions || navigation || live ? undefined : flow,
-      ...(live && { live }),
-      history: [],
+      flow: revisions || navigation || live || walkthrough ? undefined : flow,
+      ...(walkthrough && { walkthrough: true, completedSteps: [] }),
+      ...(live && { live, liveSource: live.provider || 'gemini-live' }),
+      history: carriedHistory,
+      recordedSteps: carriedSteps,
       pending: [],
-      rounds: 0,
-      roundLimit: this.roundsPerCheckpoint,
-      stepLimit: this.stepsPerCheckpoint,
+      rounds: carriedRounds,
+      settledRounds: carriedSettled,
+      spentRounds: carriedSpentRounds,
+      spentSteps: carriedSpentSteps,
+      roundLimit: revisions ? (prev.roundLimit ?? this.roundsPerCheckpoint) : this.roundsPerCheckpoint,
+      stepLimit: revisions ? (prev.stepLimit ?? this.stepsPerCheckpoint) : this.stepsPerCheckpoint,
       checkpoint: null,
-      local: !live && (this.config.mode === 'local' || !!navigation),
+      local: !live && !walkthrough && (this.config.mode === 'local' || !!navigation),
       ...(navigation && { navigation, external: true }),
     }
     // A local follow-up can only use the immediately preceding scroll. Never
@@ -993,6 +1560,7 @@ export class Session {
       goal: String(goal || 'MCP action').slice(0, 200),
       voice: false,
       history: [],
+      recordedSteps: [],
       pending,
       prepare,
       assertTarget,
@@ -1006,8 +1574,54 @@ export class Session {
     return this.advance()
   }
 
+  // Replay a validated, parameter-substituted workflow step-by-step through
+  // Session, safety-floor, and current askPolicy. Explicitly retains flow: true
+  // and preserves voice: true whenever triggered by a voice command.
+  submitWorkflow(workflowPlan, { voice = false } = {}) {
+    if (!workflowPlan || typeof workflowPlan !== 'object' || !Array.isArray(workflowPlan.steps) || !workflowPlan.steps.length) {
+      throw Error('工作流缺少可执行步骤')
+    }
+    const prev = this.task
+    this.interrupt('superseded')
+    if (prev) this.remember(prev, '已被新指令打断')
+    this.scroll = null
+    const wfName = String(workflowPlan.name || '工作流').slice(0, 80)
+    this.task = {
+      activity: new Activity(),
+      goal: String(workflowPlan.goal || ('工作流 · ' + wfName)).slice(0, 200),
+      voice: Boolean(voice),
+      flow: true,
+      workflow: {
+        id: String(workflowPlan.id || ''),
+        name: wfName,
+        appHint: workflowPlan.appHint,
+        steps: workflowPlan.steps.slice(),
+        index: 0,
+        resolveStep: typeof workflowPlan.resolveStep === 'function' ? workflowPlan.resolveStep : null,
+        verifyStep: typeof workflowPlan.verifyStep === 'function' ? workflowPlan.verifyStep : null,
+        selectedCandidate: null,
+        disambiguation: null,
+        currentStep: null,
+        currentControlLabel: '',
+        currentMode: 'local',
+        stepMeta: null,
+        initialFocus: undefined,
+        initialFocusName: '',
+      },
+      history: [],
+      recordedSteps: [],
+      pending: [],
+      rounds: 0,
+      roundLimit: Math.max(this.roundsPerCheckpoint, workflowPlan.steps.length + 2),
+      stepLimit: Math.max(this.stepsPerCheckpoint, workflowPlan.steps.length + 2),
+      checkpoint: null,
+      local: false,
+    }
+    return this.advance()
+  }
+
   remember(task, result) {
-    if (task.external || (task.local && this.config.mode !== 'local')) return
+    if (task.skipMemory || task.external || task.workflow || (task.local && this.config.mode !== 'local')) return
     this.memory.push({
       goal: modelGoal(task.goal, task.revisions),
       actions: sharedHistory(task).slice(-5).map(describe),
@@ -1019,6 +1633,9 @@ export class Session {
   async advance(previous) {
     const cfg = { ...this.config }
     const task = this.task
+    // A resumed task can return to paused with the same identity and a
+    // null controller. Speech captured in the previous run is then stale.
+    task.runId = (task.runId ?? 0) + 1
     const controller = (this.controller = new AbortController())
     let stale = 0, progress = task.history.length
     for (;;) {
@@ -1042,7 +1659,7 @@ export class Session {
           task.pending = []
           this.host.discardPlan?.(task)
           if (error.reason === 'focus') {
-            const acted = task.history.some(isInput)
+            const acted = !cfg.dryRun && task.history.some(isInput)
             settleLiveTask(
               task,
               acted
@@ -1088,6 +1705,66 @@ export class Session {
     }
   }
 
+  async runWalkthrough(task, cfg, parent) {
+    if (!cfg.guide || !this.host.walkthrough?.run) {
+      throw Error('当前模式不支持引导教学')
+    }
+    task.activity.route = cfg.mode === 'vision' ? 'vision' : 'local'
+    const resumed = Boolean(task.resumed)
+    task.resumed = false
+    const result = await untilAbort(
+      this.host.walkthrough.run({
+        goal: task.goal,
+        revisions: task.revisions,
+        resumed,
+        completedSteps: task.completedSteps,
+        signal: parent,
+        update: (phase, text, extra = {}) => {
+          if (parent.aborted || this.task !== task) return
+          this.update(phase, text, extra)
+        },
+      }),
+      parent,
+    )
+    parent.throwIfAborted()
+    if (this.task !== task) return
+    if (Array.isArray(result?.completedSteps)) task.completedSteps = result.completedSteps
+    if (result?.status === 'cancelled') return
+    if (result?.status === 'paused') {
+      this.controller = null
+      this.update('paused', result.message || '引导教学已暂停，准备好后可继续', {
+        walkthrough: {
+          active: true,
+          status: 'paused',
+          paused: true,
+          reason: result.reason || 'ambiguous',
+          stepNumber: result.step?.stepNumber,
+          generationId: result.generationId,
+          blockedInput: Boolean(result.blockedInput),
+        },
+      })
+      return
+    }
+    if (result?.status === 'complete') {
+      const message = result.message || '引导教学已完成'
+      this.remember(task, message)
+      this.update('done', message, {
+        walkthrough: {
+          active: false,
+          status: 'complete',
+          paused: false,
+          alreadyComplete: Boolean(result.alreadyComplete),
+          completedSteps: result.completedSteps?.length ?? 0,
+          generationId: result.generationId,
+        },
+      })
+      parent.throwIfAborted()
+      this.controller = this.task = null
+      return
+    }
+    throw Error('无法确认引导教学进度，请重试')
+  }
+
   async runTask(task, cfg, previous, parent) {
     // Start external preflight under the same cancellation as the input it guards.
     if (task.prepare) {
@@ -1113,10 +1790,84 @@ export class Session {
         return
       }
       this.update('running', '正在打开网址', { kind: 'navigate' })
+      while (this.voiceHold?.task === task) await this.waitForVoiceInput(task, parent)
       parent.throwIfAborted()
       await untilAbort(this.host.openAddress(task.navigation, parent), parent)
       parent.throwIfAborted()
       this.update('done', '已将网址交给浏览器')
+      this.controller = this.task = null
+      return
+    }
+    if (task.walkthrough) {
+      await this.runWalkthrough(task, cfg, parent)
+      return
+    }
+    if (task.backgroundBrowser) {
+      const bg = task.backgroundBrowser
+      task.activity.route = 'background-browser'
+      if (cfg.dryRun) {
+        this.update('done', '预演：后台只读检索 · ' + bg.domain, { dryRun: true, executed: false })
+        this.controller = this.task = null
+        return
+      }
+      const backgroundApproval = {
+        domain: bg.domain,
+        entryUrl: bg.entryUrl,
+        query: bg.query,
+        allowedHosts: bg.allowedHosts,
+        readonly: true,
+        followResult: bg.followResult,
+        scopeSummary: bg.scopeSummary,
+      }
+      await this.ask(
+        {
+          name: 'backgroundSearch',
+          review: '将在独立无登录临时浏览器中只读检索。',
+        },
+        parent,
+        {
+          required: true,
+          countdownAllowed: false,
+          backgroundApproval,
+        },
+      )
+      parent.throwIfAborted()
+      this.update('running', '正在后台检索 · ' + bg.domain, {
+        kind: 'background-browser',
+        backgroundBrowser: {
+          stage: 'connecting',
+          domain: bg.domain,
+          entryUrl: bg.entryUrl,
+          query: bg.query,
+        },
+      })
+      const onProgress = (info) => {
+        if (parent.aborted || this.task !== task) return
+        const stageText =
+          info?.stage === 'verifying'
+            ? '正在核验页面内容 · ' + bg.domain
+            : info?.stage === 'following_result'
+              ? '正在打开范围内结果页 · ' + bg.domain
+              : '正在后台加载 · ' + bg.domain
+        this.update('running', stageText, {
+          kind: 'background-browser',
+          backgroundBrowser: {
+            stage: info?.stage || 'loading',
+            domain: bg.domain,
+            entryUrl: bg.entryUrl,
+            url: info?.url || bg.entryUrl,
+            query: bg.query,
+          },
+        })
+      }
+      while (this.voiceHold?.task === task) await this.waitForVoiceInput(task, parent)
+      parent.throwIfAborted()
+      const result = await untilAbort(this.host.backgroundSearch(bg, parent, onProgress), parent)
+      parent.throwIfAborted()
+      const finalPhase = result?.status === 'blocked' || result?.status === 'timeout' ? 'error' : 'done'
+      this.update(finalPhase, result?.summary || '后台检索已结束', {
+        backgroundResult: result,
+      })
       this.controller = this.task = null
       return
     }
@@ -1132,19 +1883,136 @@ export class Session {
           task.turn = null
         }
       }
+      if (!task.pending.length && task.workflow) {
+        const signal = parent
+        const wf = task.workflow
+        if (wf.index >= wf.steps.length) {
+          task.pending = [{ name: 'done', text: '工作流已完成：' + wf.name }]
+        } else {
+          if (task.rounds >= this.maxRounds) throw Error('已达到 ' + this.maxRounds + ' 轮上限，请重新下令')
+          task.rounds++
+          const step = wf.steps[wf.index]
+          if (cfg.guide && !visibleOnly.has(step.name)) {
+            throw Error('仅标注模式下不能操作界面，请改用“圈出”或“指出”')
+          }
+          const focus = cfg.desktop && !visibleOnly.has(step.name) ? this.host.focusToken?.() : undefined
+          if (cfg.desktop && !visibleOnly.has(step.name)) {
+            if (focus == null) throw Error('无法确认目标窗口，已停止工作流重放')
+            const currentFocusName = focusName(this.host, focus) || ''
+            if (wf.initialFocus === undefined) {
+              wf.initialFocus = focus
+              wf.initialFocusName = currentFocusName
+            } else if (!isSameFocusOwner(wf.initialFocus, wf.initialFocusName, focus, currentFocusName)) {
+              throw Error('目标窗口已切换到其他应用，已停止工作流重放')
+            }
+          }
+          this.update('thinking', `${wf.name} · 第 ${wf.index + 1}/${wf.steps.length} 步`, {
+            workflowStep: {
+              id: wf.id,
+              name: wf.name,
+              index: wf.index,
+              total: wf.steps.length,
+              target: step.target || step.canvasTarget || step.name,
+            },
+          })
+          signal.throwIfAborted()
+          task.axContext?.invalidate()
+          task.axContext = null
+          task.evidence = undefined
+          const resolver = wf.resolveStep || this.host.resolveWorkflowStep
+          if (typeof resolver !== 'function') throw Error('工作流重定位处理器未就绪')
+          const selectedCandidate = wf.selectedCandidate
+          wf.selectedCandidate = null
+          const resolved = await untilAbort(
+            resolver(
+              step,
+              wf.index,
+              {
+                task,
+                config: cfg,
+                focus,
+                selectedCandidate,
+                recordEvidence(value) {
+                  signal.throwIfAborted()
+                  task.evidence = value
+                },
+                recordObservation(observation) {
+                  signal.throwIfAborted()
+                  task.axContext?.invalidate()
+                  const ctx = createAxContext(observation)
+                  task.axContext = ctx
+                  if (!task.axLabels) task.axLabels = new Set()
+                  for (const label of ctx.exposedLabels()) task.axLabels.add(label)
+                  return ctx
+                },
+              },
+              signal,
+            ),
+            signal,
+          )
+          signal.throwIfAborted()
+          if (focus !== undefined && focusChanged(this.host, focus)) {
+            throw Error('目标窗口已切换，已停止工作流重放')
+          }
+          if (!resolved || resolved.status === 'blocked') {
+            throw Error(resolved?.message || '检测到受保护或敏感目标，已阻止工作流重放')
+          }
+          if (resolved.status === 'pause') {
+            const candidates = Array.isArray(resolved.candidates) ? resolved.candidates : null
+            if (resolved.reason === 'ambiguous_target' && candidates?.length) {
+              wf.disambiguation = {
+                workflowId: wf.id,
+                workflowName: wf.name,
+                stepIndex: wf.index,
+                target: step.target || '',
+                candidates,
+              }
+            }
+            this.interrupt('workflow-pause')
+            this.update('paused', resolved.message || '工作流已暂停，请确认后继续', {
+              workflowPause: {
+                reason: resolved.reason || 'paused',
+                workflowId: wf.id,
+                workflowName: wf.name,
+                stepIndex: wf.index,
+                totalSteps: wf.steps.length,
+                target: step.target || step.name,
+                ...(candidates ? { candidates } : {}),
+              },
+            })
+            return
+          }
+          if (resolved.status !== 'ready' || !resolved.action) {
+            throw Error(resolved.message || '工作流步骤解析失败')
+          }
+          const built = action(resolved.action)
+          if (cfg.guide && !visibleOnly.has(built.name)) {
+            throw Error('仅标注模式下不能操作界面，请改用“圈出”或“指出”')
+          }
+          task.focus = focus
+          wf.currentStep = step
+          wf.currentControlLabel = resolved.controlLabel || ''
+          wf.currentMode = resolved.mode || 'local'
+          wf.stepMeta = resolved.meta || null
+          task.activity.route = wf.currentMode === 'vision' ? 'vision' : 'local'
+          task.pending = [built]
+        }
+      }
       if (!task.pending.length) {
         const signal = parent
-        if (task.rounds >= this.maxRounds) throw Error('已达到 ' + this.maxRounds + ' 轮上限，请重新下令')
-        if (task.rounds >= task.roundLimit) {
+        if (Math.max(task.rounds, task.spentRounds ?? 0) >= this.maxRounds)
+          throw Error('已达到 ' + this.maxRounds + ' 轮上限，请重新下令')
+        if (Math.max(task.rounds, task.spentRounds ?? 0) >= task.roundLimit) {
           task.checkpoint = 'rounds'
           task.pending = []
           this.interrupt()
-          this.update('paused', '已完成 ' + task.rounds + ' 轮操作，请确认进度后点「继续执行」', {
+          this.update('paused', '已完成 ' + Math.max(task.rounds, task.spentRounds ?? 0) + ' 轮操作，请确认进度后点「继续执行」', {
             checkpoint: true,
           })
           return
         }
         task.rounds++
+        task.spentRounds = (task.spentRounds ?? 0) + 1
         // Sample an existing grant before publishing thinking, then use that
         // same observation as the next plan's initial focus.
         const focus = task.approvedFocus != null ? this.host.focusToken?.() : undefined
@@ -1166,12 +2034,17 @@ export class Session {
                 clearApproval: () => this.#setApprovedFocus(),
               }))
         signal.throwIfAborted()
+        task.settledRounds = (task.settledRounds ?? 0) + 1
         task.pending = next
         if (!task.pending.length) throw Error('没有可执行的动作')
         if (!task.local) signature = batchSignature(task, cfg)
         if (
           cfg.guide &&
-          task.pending.some((a) => !visibleOnly.has(a.name === 'locate' ? a.gesture : a.name))
+          task.pending.some((item) => {
+            if (item.name === 'controlNumbers' || item.name === 'controlNumber') return false
+            if (item.name === 'locate' && cfg.localAx) return false
+            return !visibleOnly.has(item.name === 'locate' ? item.gesture : item.name)
+          })
         ) {
           throw Error('仅标注模式下不能操作界面，请改用“圈出”或“指出”')
         }
@@ -1179,8 +2052,83 @@ export class Session {
       const signal = task.turn?.signal ?? parent
       signal.throwIfAborted()
       let a = scrubAxAction(task.pending[0], task)
-      if (a.name === 'locate') {
-        if (!cfg.desktop || !cfg.localOcr) throw Error('请在设置中启用本地文字定位')
+      if (a.name === 'controlNumbers') {
+        task.skipMemory = true
+        if (!cfg.desktop || typeof this.host.controlNumbers !== 'function') {
+          throw Error('控件编号仅在桌面模式下可用，请先切换到桌面屏幕。')
+        }
+        const res = await untilAbort(this.host.controlNumbers(a.action, signal), signal)
+        signal.throwIfAborted()
+        if (!res?.ok) throw Error(res?.message || '无法使用控件编号')
+        task.pending.shift()
+        if (task.pending.length === 1 && task.pending[0].name === 'done' && res.message) {
+          task.pending[0] = { name: 'done', text: res.message }
+        }
+        continue
+      }
+      const previewControlTarget = (resolved, gesture) => {
+        const item = resolved.item
+        const label =
+          (cfg.dryRun ? '预演：' : '仅标注：') +
+          describe({ name: gesture }) +
+          (item?.number ? ' #' + item.number : '') +
+          (item?.name ? ' ' + item.name : '')
+        const markAction = {
+          name: 'mark',
+          shape: 'box',
+          x: resolved.action.x,
+          y: resolved.action.y,
+          width: item?.width ?? 68,
+          height: item?.height ?? 36,
+          color: 'blue',
+          label,
+          preview: true,
+        }
+        if (typeof this.host.previewAnnotation === 'function') {
+          this.host.previewAnnotation(markAction)
+        } else {
+          this.host.preview?.(markAction)
+        }
+        task.history.push(resolved.action)
+        task.pending.shift()
+        const prefix = cfg.dryRun ? '预演完成（未执行真实输入）：' : '仅标注模式（未执行真实输入）：已高亮目标 '
+        const targetText =
+          (item?.number ? '#' + item.number + ' ' : '') + (item?.name || describe(resolved.action))
+        const msg = prefix + targetText.trim()
+        if (task.pending.length === 1 && task.pending[0].name === 'done') {
+          task.pending[0] = { name: 'done', text: msg, controlPreview: true }
+        }
+      }
+      const byName = a.name === 'locate' && cfg.desktop && cfg.localAx && this.host.resolveControlName
+      if (a.name === 'controlNumber' || byName) {
+        task.skipMemory = true
+        if (!cfg.desktop || (!byName && !this.host.resolveControlNumber)) {
+          throw Error('控件编号仅在桌面模式下可用，请先切换到桌面屏幕。')
+        }
+        this.update('thinking', byName ? a.label : '#' + a.number)
+        signal.throwIfAborted()
+        const request = byName ? this.host.resolveControlName(a, signal) : this.host.resolveControlNumber(a, signal)
+        const resolved = await untilAbort(request, signal)
+        signal.throwIfAborted()
+        if (resolved.status === 'disambiguate') {
+          this.update('done', resolved.message, { disambiguate: true, candidates: resolved.items })
+          this.controller = this.task = null
+          return
+        }
+        // Marks borrow coordinates only. The controller keeps its binding for the next command.
+        if (a.gesture !== 'mark') {
+          if (cfg.guide || cfg.dryRun) {
+            previewControlTarget(resolved, a.gesture)
+            continue
+          }
+          task.axContext = resolved.axContext
+          task.localVerify = resolved.verify
+          task.localNearProtected = Boolean(resolved.nearProtected)
+          task.localControlAction = true
+        }
+        a = resolved.action
+      } else if (a.name === 'locate') {
+        if (!cfg.desktop || !cfg.localOcr) throw Error('请在设置中启用本地文字定位或本地控件读取')
         this.update('thinking', a.label)
         signal.throwIfAborted()
         a = action(await this.host.locate(a, signal))
@@ -1189,7 +2137,7 @@ export class Session {
       }
       if (a.name === 'movePanel' && !cfg.desktop) throw Error('只能在桌面模式下移动控制条')
       if (cfg.guide && !visibleOnly.has(a.name)) throw Error('仅标注模式下不能操作界面，请改用“圈出”或“指出”')
-      if (!task.local) checkModelStep(task, a, cfg)
+      if (!task.local && !task.workflow) checkModelStep(task, a, cfg)
       if (a.name === 'done') {
         await task.turn?.check(a)
         signal.throwIfAborted()
@@ -1207,6 +2155,18 @@ export class Session {
         }
         const cleanDone = scrubAxText(a.text, task)
         this.remember(task, cleanDone)
+        let canSaveWorkflow = false
+        if (!task.workflow && task.recordedSteps?.length) {
+          const focusNow = cfg.desktop && !cfg.guide ? this.host.focusToken?.() : undefined
+          const appName = focusNow != null ? focusName(this.host, focusNow) : ''
+          this.lastCompletedTask = {
+            desktop: Boolean(cfg.desktop),
+            scope: cfg.desktop ? 'desktop' : 'canvas',
+            appHint: appName || '',
+            steps: task.recordedSteps.slice(),
+          }
+          canSaveWorkflow = task.recordedSteps.some((s) => !s.sensitiveFocused)
+        }
         task.approvedFocus = undefined
         if (task.live) {
           if (cfg.dryRun) {
@@ -1243,23 +2203,24 @@ export class Session {
         }
         if (cfg.dryRun) {
           const previewed = task.history.filter((step) => !visibleOnly.has(step.name)).map(describe)
-          const message = previewed.length
+          const message = previewed.length && !a.controlPreview
             ? '预演完成（未执行真实输入）：' + previewed.join(' → ')
             : cleanDone
           this.update('done', message, { dryRun: true, executed: false, previewed })
         } else {
-          this.update('done', cleanDone)
+          this.update('done', cleanDone, canSaveWorkflow ? { canSaveWorkflow: true } : {})
         }
         parent.throwIfAborted()
         this.controller = this.task = null
         return
       }
-      if (task.history.length >= this.maxSteps) throw Error('已达到 ' + this.maxSteps + ' 步上限，请重新下令')
-      if (task.history.length >= task.stepLimit) {
+      if (Math.max(task.history.length, task.spentSteps ?? 0) >= this.maxSteps)
+        throw Error('已达到 ' + this.maxSteps + ' 步上限，请重新下令')
+      if (Math.max(task.history.length, task.spentSteps ?? 0) >= task.stepLimit) {
         task.checkpoint = 'steps'
         task.pending = []
         this.interrupt()
-        this.update('paused', '已完成 ' + task.history.length + ' 步操作，请确认进度后点「继续执行」', {
+        this.update('paused', '已完成 ' + Math.max(task.history.length, task.spentSteps ?? 0) + ' 步操作，请确认进度后点「继续执行」', {
           checkpoint: true,
         })
         return
@@ -1285,7 +2246,7 @@ export class Session {
       }
       // A second model call runs alongside the human decision. It only
       // has veto power. Never release a stale approval after a takeover.
-      const crossCheck = cfg.brain === 'dual' && !task.local && clicks.has(a.name)
+      const crossCheck = cfg.brain === 'dual' && !task.local && !task.workflow && clicks.has(a.name)
       if (crossCheck && !task.reviewer) throw Error('视觉核验未完成，已取消点击')
       const checked = (cfg.fastDecision || task.turn?.streaming) && crossCheck
         ? Promise.resolve(task.reviewer(a, signal)).then(() => null, (error) => error)
@@ -1315,7 +2276,19 @@ export class Session {
           task.axContext.hitsProtected(toPoint(act, axArea))
         )
       }
-      if (cfg.fastDecision && !task.local && isInput(a)) {
+      const sendContext = {
+        draft: explicitPolicy === 'turbo' && a.messageReview ? justTypedDraft(task.history, true) : '',
+        previousSend: task.previousSend,
+        sensitiveDraft: task.sensitiveDraft,
+        local: task.local,
+        external: task.external,
+        voice: Boolean(task.voice),
+        live: Boolean(task.live),
+        flow: Boolean(task.flow || task.workflow),
+        workflow: Boolean(task.workflow),
+        focus,
+      }
+      if (cfg.fastDecision && !task.local && !task.workflow && isInput(a)) {
         if (task.flow?.hold) await task.flow.wait(signal, true)
         assertFocus()
         // A fresh sample and the risk vote are independent read-only work.
@@ -1323,7 +2296,11 @@ export class Session {
         const prevAx = a[axTarget]
         const allowGroupedRisk = groupKeyboard && !isAxClick(a) && !hitsProtected(a)
         const [assessed] = await untilAbort(Promise.all([
-          this.host.assessAction(a, task, signal, allowGroupedRisk),
+          this.host.assessAction(a, task, signal, allowGroupedRisk, {
+            ...sendContext,
+            // Only an identified send with a locally typed draft gets the relaxed risk question.
+            allowTurboSend: !!sendContext.draft && canUseTurboSend(cfg, sendContext, { ignoreRisk: true }),
+          }),
           task.turn?.check(a),
         ]), signal)
         if (prevAx && assessed && !assessed[axTarget]) {
@@ -1346,9 +2323,10 @@ export class Session {
       }
       const needsSingleLabel =
         !cfg.fastDecision &&
-        !cfg.axTree &&
+        (!cfg.axTree || task.workflow?.currentMode === 'vision') &&
         cfg.desktop &&
         !task.local &&
+        (!task.workflow || task.workflow.currentMode === 'vision') &&
         !axClick &&
         clicks.has(a.name) &&
         a.x != null &&
@@ -1397,14 +2375,7 @@ export class Session {
         ? a[actionRisk] ?? (a[lowRiskClick] ? 'low' : a.review ? 'needs_review' : null)
         : null
       const approvalContext = {
-        draft: explicitPolicy === 'turbo' && a.messageReview ? justTypedDraft(task.history, true) : '',
-        previousSend: task.previousSend,
-        sensitiveDraft: task.sensitiveDraft,
-        local: task.local,
-        external: task.external,
-        voice: task.voice,
-        flow: !!task.flow,
-        focus,
+        ...sendContext,
         focusName: activeFocusName,
         axClick,
         hasAxContext,
@@ -1414,7 +2385,13 @@ export class Session {
         axFocusedControl,
         observedLabel: a[observedLabel],
         ocrTarget: a[ocrTarget],
+        controlLabel:
+          task.workflow && task.workflow.currentMode !== 'vision'
+            ? task.workflow.currentControlLabel || undefined
+            : undefined,
+        riskTargetHint: task.workflow?.currentStep?.target || undefined,
         protectedHit,
+        nearProtected: Boolean(task.localNearProtected),
         verifiedTarget: task.verifiedTarget,
         sameApprovedFocus,
         groupReview,
@@ -1426,7 +2403,10 @@ export class Session {
         crossCheck,
       }
       const decision = evaluateApproval(a, cfg, approvalContext)
-      const review = decision.requiresReview
+      // A matching goal cannot prove that the new coordinates point at
+      // the corrected control. Review the actual input even in Turbo.
+      const continuing = task.live?.continuation && isInput(a)
+      const review = continuing || decision.requiresReview
       const strictWatch = Boolean(decision.safetyFloor || resolvedRisk === 'unknown')
       if (task.turn) task.turn.strictWatch = strictWatch
       const startApproval = decision.allowGrouped
@@ -1435,7 +2415,7 @@ export class Session {
         this.#setApprovedFocus()
       }
       const recheckTarget =
-        axClick ||
+        (axClick && (!task.workflow || (task.evidence != null && typeof this.host.recheck === 'function'))) ||
         (task.evidence &&
           clicks.has(a.name) &&
           this.host.recheck &&
@@ -1449,6 +2429,7 @@ export class Session {
         // Do not mistake our own annotation for an obscured click target.
         if (visibleOnly.has(a.name)) task.turn.target = undefined
       }
+      let inputReview
       if (review) {
         if (task.flow?.hold) await task.flow.wait(signal, true)
         assertFocus()
@@ -1458,6 +2439,7 @@ export class Session {
         const approval = this.ask(a, signal, {
           grouped: startApproval,
           required:
+            continuing ||
             Boolean(decision.safetyFloor) ||
             !decision.allowCountdown ||
             groupReview ||
@@ -1470,7 +2452,8 @@ export class Session {
           countdownAllowed: decision.allowCountdown,
           reviewReason: decision.reviewReason,
           messageReview: a.messageReview,
-        }).then(() => {
+        }).then((answer) => {
+          inputReview = answer
           signal.throwIfAborted()
           this.host.timing?.('approval', start)
           if (crossCheck) this.update('thinking', '正在核对点击位置…', { checkingTarget: true })
@@ -1516,11 +2499,12 @@ export class Session {
           task.turn.stopWatching()
         }
       }
-      const guardVoice = (cfg.fastDecision || task.voice || !!task.flow) && isInput(a)
-      const needsRevalidate = cfg.fastDecision && !task.local && isInput(a)
+      // A spoken interruption also guards a task started from the keyboard.
+      const guardVoice = !visibleOnly.has(a.name)
+      const needsRevalidate = cfg.fastDecision && !task.local && !task.workflow && isInput(a)
       let announced = false
       for (;;) {
-        if (guardVoice) await this.waitForVoiceInput(task, signal)
+        if (guardVoice && this.voiceHold?.task === task) await this.waitForVoiceInput(task, signal)
         if (task.flow?.hold) await task.flow.wait(signal, true)
         signal.throwIfAborted()
         const epoch = task.voiceEpoch
@@ -1533,6 +2517,11 @@ export class Session {
           const current = await untilAbort(this.host.revalidatePlan(a, task, signal), signal)
           signal.throwIfAborted()
           if (!current) throw new StalePlan('revalidation')
+        } else if (axClick && task.local && typeof task.localVerify === 'function') {
+          assertFocus()
+          this.host.clearPreview?.()
+          await untilAbort(task.localVerify(a, signal), signal)
+          signal.throwIfAborted()
         } else if (recheckTarget) {
           if (axClick && (task.evidence == null || typeof this.host.recheck !== 'function')) {
             throw Error('缺少目标复检证据，已取消点击')
@@ -1540,6 +2529,10 @@ export class Session {
           assertFocus()
           if (axClick) this.host.clearPreview?.()
           await untilAbort(this.host.recheck(task.evidence, a, signal, cfg.speed === 'fast' && !cfg.localOcr), signal)
+          signal.throwIfAborted()
+        }
+        if (task.workflow?.stepMeta?.recheckFocus) {
+          await untilAbort(task.workflow.stepMeta.recheckFocus(), signal)
           signal.throwIfAborted()
         }
         if (!announced) this.update('running', describe(a), { kind: a.name })
@@ -1551,6 +2544,28 @@ export class Session {
         if (!guardVoice || (epoch === task.voiceEpoch && this.voiceHold?.task !== task)) break
       }
       assertFocus()
+      if (inputReview?.verifyInput && a.name === 'type') {
+        task.inputRecoveryAuth = {
+          granted: true,
+          taskId: String(task.recoveryTaskId ??= ++this.seq),
+          approvalId: inputReview.approvalId,
+        }
+        const captureEpoch = task.voiceEpoch
+        const capture = this.host.captureInputRecovery({ action: a, focus, authorization: task.inputRecoveryAuth, signal })
+        await untilAbort(Promise.resolve(capture).then((result) => {
+          if (result?.status !== 'captured') {
+            if (!signal.aborted) task.inputRecoveryAuth = null
+          } else if (signal.aborted || this.task !== task) {
+            this.host.releaseInputRecovery?.(result.token)
+          } else {
+            task.inputRecoveryToken = result.token
+          }
+        }), signal)
+        signal.throwIfAborted()
+        if (captureEpoch !== task.voiceEpoch || this.voiceHold?.task === task)
+          return this.takeOver('指令已变化，请检查后继续')
+        assertFocus()
+      }
       if (axClick && !resolveAxBinding(a, task.axContext)) throw new StalePlan('ax')
       if (startApproval && review) {
         this.#setApprovedFocus(focus)
@@ -1562,15 +2577,51 @@ export class Session {
         task.previousBatch = signature
       }
       // Dequeue before dispatch so a partially delivered key or drag isn't replayed.
+      task.recoveredVerified = false
       task.inputInFlight = !cfg.dryRun && isInput(a) ? a.name : null
-      if (task.live && task.inputInFlight) task.live.inputStarted = true
+      if (task.inputInFlight) {
+        task.dispatchedAction = a
+        task.dispatchedSettled = false
+        task.dispatchedFocus = focus
+      }
+      const inputProgress = task.inputInFlight === 'type'
+        ? { dispatched: 0, total: Array.from(a.text).length, uncertain: false, complete: false }
+        : null
+      task.inputProgress = inputProgress
+      let progressOpen = true
+      let reportInputProgress = inputProgress
+        ? (update) => {
+            if (!progressOpen || this.task !== task || task.inputProgress !== inputProgress) return
+            if (Number.isInteger(update.dispatched) &&
+                update.dispatched >= inputProgress.dispatched &&
+                update.dispatched <= inputProgress.total) {
+              inputProgress.dispatched = update.dispatched
+            }
+            if (update.uncertain) inputProgress.uncertain = true
+            if (update.complete && inputProgress.dispatched === inputProgress.total)
+              inputProgress.complete = true
+          }
+        : undefined
+      // Desktop clicks can be interrupted while aiming. Other hosts may
+      // dispatch immediately, so keep their conservative in-flight status.
+      if (task.live && cfg.desktop && this.host.reportsMouseDown && clicks.has(task.inputInFlight)) {
+        task.inputInFlight = null
+        task.live.inputStarted = false
+        reportInputProgress = ({ mouseDown }) => {
+          if (!mouseDown || !progressOpen || this.task !== task) return
+          task.inputInFlight = a.name
+          task.live.inputStarted = true
+        }
+      } else if (task.live && task.inputInFlight) task.live.inputStarted = true
       task.pending.shift()
       let dispatchEpoch = task.voiceEpoch
       // The endpoint of the SAME utterance can land during pointer travel.
       // Only resume a still-identical issued clause after final ASR and a
       // new screen check. New speech, a revision or a second hold still vetoes.
       const issued = guardVoice && a.name === 'click' && task.flow?.issued
+      const dispatch = guardVoice ? { controller: new AbortController(), owner: issued && task.flow } : null
       const beforePress = issued ? async () => {
+        dispatch.owner = null
         const hold = this.voiceHold
         if (hold?.task !== task || hold.owner !== task.flow || task.flow.ended ||
             task.voiceEpoch !== (dispatchEpoch ?? 0) + 1) return
@@ -1626,12 +2677,31 @@ export class Session {
         }
       }
       if (a.name === 'wait') await delay(a.ms, signal)
-      else {
+      else if (cfg.dryRun && typeof this.host.perform !== 'function' && !visibleOnly.has(a.name)) {
+        if (a.x != null && a.y != null) {
+          this.host.previewAnnotation?.({
+            name: 'mark',
+            shape: 'box',
+            x: a.x,
+            y: a.y,
+            width: 68,
+            height: 36,
+            color: 'blue',
+            label: '预演：' + describe(a),
+            preview: true,
+          })
+        }
+        if (axClick) {
+          task.axContext?.consume(a[axTarget].id)
+          task.axContext = null
+        }
+      } else {
+        task.dispatch = dispatch
         try {
           await this.host.perform(
             a,
             cfg,
-            signal,
+            dispatch ? AbortSignal.any([signal, dispatch.controller.signal]) : signal,
             (position) => {
               // A new utterance can start during pointer travel or focus restore.
               // Never send a key or mouse-down on the preceding approval then.
@@ -1643,15 +2713,41 @@ export class Session {
             },
             beforePress,
             verifyAx,
+            reportInputProgress,
           )
+        } catch (error) {
+          if (!dispatch?.controller.signal.aborted || this.voiceHold?.task !== task) throw error
         } finally {
+          if (task.dispatchedAction === a) task.dispatchedSettled = true
+          if (task.interruptedInput?.action === a) {
+            task.interruptedInput.settled = true
+            task.interruptedInput.progress = inputProgress ? { ...inputProgress } : null
+          }
+          if (task.dispatch === dispatch) task.dispatch = null
+          progressOpen = false
           if (axClick) {
             task.axContext?.consume(a[axTarget].id)
             task.axContext = null
           }
+          if (task.localControlAction) {
+            this.host.onControlNumberActionComplete?.()
+            task.localVerify = null
+            task.localNearProtected = false
+            task.localControlAction = false
+          }
+        }
+        if (dispatch?.controller.signal.aborted) {
+          // Let the transcript pause or stop the task. A transient may unblock
+          // a queued action, but never replay a partially delivered one.
+          while (this.voiceHold?.task === task) await this.waitForVoiceInput(task, parent)
+          parent.throwIfAborted()
+          return this.takeOver('输入已中断，请确认后重新下令')
         }
       }
       signal.throwIfAborted()
+      if (a.name === 'scroll' && !cfg.dryRun) {
+        this.host.invalidateControlNumbers?.('scroll')
+      }
       if (!task.local && task.inputInFlight) {
         // Only a dispatched input advances the comparison baseline.
         task.priorEvidence = task.evidence
@@ -1687,9 +2783,38 @@ export class Session {
           task.verifiedTarget = null
         }
       }
-      task.inputInFlight = null
       task.validationFeedback = null
       task.history.push(a)
+      task.spentSteps = (task.spentSteps ?? 0) + 1
+      if (task.workflow) {
+        const wf = task.workflow
+        const verifier = wf.verifyStep || this.host.verifyWorkflowStep
+        const currentStep = wf.currentStep
+        const stepMeta = wf.stepMeta
+        if (!cfg.dryRun && typeof verifier === 'function' && currentStep) {
+          const check = await untilAbort(
+            verifier(currentStep, a, wf.index, { task, config: cfg, focus, meta: stepMeta }, signal),
+            signal,
+          )
+          signal.throwIfAborted()
+          if (!check?.ok) throw Error(check?.message || '未能确认步骤预期效果，已停止工作流重放')
+        }
+        wf.index++
+        wf.currentStep = null
+        wf.currentControlLabel = ''
+        wf.stepMeta = null
+      } else if (!cfg.dryRun && !task.external && !task.live) {
+        task.recordedSteps ??= []
+        task.recordedSteps.push(buildRecordedStep(a, approvalContext, cfg, this.host))
+      }
+      // An interrupted verification must never make Resume repeat a dispatched input.
+      task.inputInFlight = null
+      task.inputProgress = null
+      if (task.inputRecoveryToken != null) this.host.releaseInputRecovery?.(task.inputRecoveryToken)
+      task.inputRecoveryToken = null
+      task.inputRecoveryAuth = null
+      task.dispatchedAction = null
+      task.dispatchedFocus = null
       // Keep only risk flags across clicks, scrolling and cursor movement. A failed
       // or rejected action must never clear the pending draft or count as a send.
       if (explicitPolicy === 'turbo') {
@@ -1705,7 +2830,7 @@ export class Session {
       }
       if (task.live) {
         task.live.inputStarted = false
-        task.live.executedActions = task.history.slice()
+        task.live.executedActions = cfg.dryRun ? [] : task.history.slice()
       }
       // An explicit wait or panel move already settled the screen for the next observation.
       if (

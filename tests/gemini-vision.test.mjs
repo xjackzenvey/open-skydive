@@ -115,7 +115,7 @@ test('Gemini SSE streams early action previews, ignores thought parts, and recor
     async (url, init) => {
       assert.equal(
         url,
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse',
+        `https://generativelanguage.googleapis.com/v1beta/models/${DEFAULT_GEMINI_MODEL}:streamGenerateContent?alt=sse`,
       )
       assert.equal(init.headers['x-goog-api-key'], provider.geminiKey)
       assert.equal(init.headers.Authorization, undefined)
@@ -379,7 +379,7 @@ test('Gemini sets dynamic-thinking token budgets safely, treats unspecified fini
   assert.equal(isGemini25Flash('gemini-2.5-pro'), false)
   assert.equal(isGemini25Flash('gemini-2.0-flash'), false)
 
-  // Normal planning uses 4096 maxOutputTokens and omits thinkingConfig.
+  // Normal planning uses 4096 maxOutputTokens and LOW thinkingLevel on default Gemini Helium.
   let normalBody
   const activity1 = new Activity()
   const click = { name: 'click', x: 500, y: 500 }
@@ -422,7 +422,7 @@ test('Gemini sets dynamic-thinking token budgets safely, treats unspecified fini
   )
   assert.deepEqual(sseRes, [click])
   assert.equal(normalBody.generationConfig.maxOutputTokens, 4096)
-  assert.equal(normalBody.generationConfig.thinkingConfig, undefined)
+  assert.deepEqual(normalBody.generationConfig.thinkingConfig, { thinkingLevel: 'LOW' })
   assert.deepEqual(activity1.report().tokens, { input: 100, output: 100, total: 200 })
 
   // Thoughts-only usageMetadata (missing candidatesTokenCount) is still recorded cleanly.
@@ -445,20 +445,26 @@ test('Gemini sets dynamic-thinking token budgets safely, treats unspecified fini
   )
   assert.deepEqual(activity2.report().tokens, { input: 90, output: 40, total: 130 })
 
-  // shortReview uses 2048 tokens and passes thinkingBudget: 0 ONLY on gemini-2.5-flash*.
-  for (const [model, expectBudgetZero] of [
-    ['gemini-2.5-flash', true],
-    ['gemini-2.5-pro', false],
-    ['gemini-2.0-flash', false],
+  // shortReview uses 2048 tokens; thinkingConfig matches each Gemini model family.
+  for (const [model, reviewing, expectedThinking] of [
+    ['gemini-helium', false, { thinkingLevel: 'LOW' }],
+    ['gemini-helium', true, { thinkingLevel: 'MINIMAL' }],
+    ['gemini-4-hydrogen', false, { thinkingLevel: 'LOW' }],
+    ['gemini-4-neon', true, { thinkingLevel: 'LOW' }],
+    ['gemini-4-carbon', false, { thinkingLevel: 'LOW' }],
+    ['gemini-2.5-flash', true, { thinkingBudget: 0 }],
+    ['gemini-2.5-flash', false, undefined],
+    ['gemini-2.5-pro', true, undefined],
+    ['gemini-2.0-flash', true, undefined],
   ]) {
-    let reviewBody
+    let seenBody
     await planGemini(
       { geminiKey: provider.geminiKey, model },
-      { ...baseTask, reviewing: true },
+      reviewing ? { ...baseTask, reviewing: true } : baseTask,
       IMAGE,
       new AbortController().signal,
       async (_url, init) => {
-        reviewBody = JSON.parse(init.body)
+        seenBody = JSON.parse(init.body)
         return Response.json({
           candidates: [
             { finishReason: 'STOP', content: { parts: [{ text: '{"actions":[{"name":"mark","x":100,"y":100}]}' }] } },
@@ -466,11 +472,7 @@ test('Gemini sets dynamic-thinking token budgets safely, treats unspecified fini
         })
       },
     )
-    assert.equal(reviewBody.generationConfig.maxOutputTokens, 2048, model)
-    assert.deepEqual(
-      reviewBody.generationConfig.thinkingConfig,
-      expectBudgetZero ? { thinkingBudget: 0 } : undefined,
-      model,
-    )
+    assert.equal(seenBody.generationConfig.maxOutputTokens, reviewing ? 2048 : 4096, model)
+    assert.deepEqual(seenBody.generationConfig.thinkingConfig, expectedThinking, `${model} reviewing=${reviewing}`)
   }
 })

@@ -23,6 +23,13 @@ export const PROVIDER_NAMES = Object.freeze({
 
 export const AMBIGUOUS_SK_CANDIDATES = Object.freeze(['openai', 'deepseek', 'proxy'])
 
+// Use the URL parser's canonical hostname in both the renderer and main process.
+export function isLoopbackUrl(value) {
+  const url = value instanceof URL ? value : URL.parse(value)
+  return !!url && ['http:', 'https:'].includes(url.protocol) &&
+    (['localhost', '[::1]'].includes(url.hostname) || /^127(?:\.\d{1,3}){3}$/.test(url.hostname))
+}
+
 export function providerHost(provider) {
   return Object.hasOwn(PROVIDER_HOSTS, provider) ? PROVIDER_HOSTS[provider] : ''
 }

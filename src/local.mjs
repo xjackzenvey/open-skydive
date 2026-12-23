@@ -9,32 +9,32 @@ const themes = [
 ]
 
 const shortcuts = [
-  [/^(?:new tab|open a new tab|nueva pesta[nñ]a|abrir (?:una )?nueva pesta[nñ]a|abr[ií] (?:una )?nueva pesta[nñ]a|(?:新建(?:一个)?|打开(?:一个)?新)标签页)$/i, 'primary+t'],
-  [/^(?:(?:go to (?:the )?)?next tab|pesta[nñ]a siguiente|siguiente pesta[nñ]a|(?:切换到)?下一个标签页)$/i, 'primary+tab'],
-  [/^(?:(?:go to (?:the )?)?previous tab|pesta[nñ]a anterior|anterior pesta[nñ]a|(?:切换到)?上一个标签页)$/i, 'primary+shift+tab'],
+  [/^(?:new tab|open a new tab|nueva pesta[nñ]a|abrir (?:una )?nueva pesta[nñ]a|abr[ií] (?:una )?nueva pesta[nñ]a|(?:新建(?:一个)?|打开(?:一个)?新)标签页|নতুন ট্যাব(?: খুলুন)?|नया टैब(?: खोलें| खोलो)?)$/i, 'primary+t'],
+  [/^(?:(?:go to (?:the )?)?next tab|pesta[nñ]a siguiente|siguiente pesta[nñ]a|(?:切换到)?下一个标签页|পরের ট্যাব|अगला टैब)$/i, 'primary+tab'],
+  [/^(?:(?:go to (?:the )?)?previous tab|pesta[nñ]a anterior|anterior pesta[nñ]a|(?:切换到)?上一个标签页|আগের ট্যাব|पिछला टैब)$/i, 'primary+shift+tab'],
   [/^(?:reopen (?:closed )?tab|reabrir pesta[nñ]a|reabr[ií] (?:la )?pesta[nñ]a|恢复标签页)$/i, 'primary+shift+t'],
   [/^(?:bold(?: the selection)?|negrita|加粗)$/i, 'primary+b'],
   [/^(?:italic|cursiva|斜体)$/i, 'primary+i'],
   [/^(?:underline|subrayado|下划线)$/i, 'primary+u'],
-  [/^(?:select all|seleccionar todo|seleccion[aá] todo|全选)$/i, 'primary+a'],
-  [/^(?:undo|deshacer|deshac[eé]|撤销)$/i, 'primary+z'],
-  [/^(?:redo|rehacer|rehac[eé]|重做)$/i, 'primary+shift+z'],
+  [/^(?:select all|seleccionar todo|seleccion[aá] todo|全选|সব (?:নির্বাচন|সিলেক্ট) করুন|(?:सब|सभी) (?:चुनें|सेलेक्ट करें))$/i, 'primary+a'],
+  [/^(?:undo|deshacer|deshac[eé]|撤销|আন্ডু|পূর্বাবস্থায় ফেরান|अनडू|अंडू|पूर्ववत करें)$/i, 'primary+z'],
+  [/^(?:redo|rehacer|rehac[eé]|重做|রিডু|रीडू)$/i, 'primary+shift+z'],
   [
-    /^(?:find(?: on (?:this |the )?page)?|search (?:this |the )?page|buscar(?: en (?:esta |la )?p[aá]gina)?|busc[aá](?: en (?:esta |la )?p[aá]gina)?|查找|(?:在)?(?:本页|网页|页面)内?查找)$/i,
+    /^(?:find(?: on (?:this |the )?page)?|search (?:this |the )?page|buscar(?: en (?:esta |la )?p[aá]gina)?|busc[aá](?: en (?:esta |la )?p[aá]gina)?|查找|(?:在)?(?:本页|网页|页面)内?查找|(?:পৃষ্ঠায়|পেজে) খুঁজুন|(?:पेज|पृष्ठ) में खोजें)$/i,
     'primary+f',
   ],
-  [/^(?:scroll to (?:the )?top|ir (?:al inicio|arriba)|(?:回到|滚到|滚动到)(?:页面)?顶部)$/i, 'home'],
-  [/^(?:scroll to (?:the )?bottom|ir (?:al final|abajo)|(?:滚到|滚动到)(?:页面)?底部)$/i, 'end'],
-  [/^(?:page up|re p[aá]g|p[aá]gina arriba|上一页|向上翻页)$/i, 'pageup'],
-  [/^(?:page down|av p[aá]g|p[aá]gina abajo|下一页|向下翻页)$/i, 'pagedown'],
+  [/^(?:scroll to (?:the )?top|ir (?:al inicio|arriba)|(?:回到|滚到|滚动到)(?:页面)?顶部|সবার উপরে যান|শীর্ষে যান|सबसे ऊपर जाए[ंँ]|शीर्ष पर जाए[ंँ])$/i, 'home'],
+  [/^(?:scroll to (?:the )?bottom|ir (?:al final|abajo)|(?:滚到|滚动到)(?:页面)?底部|সবার ন[িী]চে যান|सबसे नीचे जाए[ंँ])$/i, 'end'],
+  [/^(?:page up|re p[aá]g|p[aá]gina arriba|上一页|向上翻页|আগের পাতা|পূর্ববর্তী পাতা|পেজ আপ|पिछला (?:पेज|पृष्ठ)|पेज अप)$/i, 'pageup'],
+  [/^(?:page down|av p[aá]g|p[aá]gina abajo|下一页|向下翻页|পরের পাতা|পরবর্তী পাতা|পেজ ডাউন|अगला (?:पेज|पृष्ठ)|पेज डाउन)$/i, 'pagedown'],
 ]
 // Only strip known request forms. Match the entire remaining command so
 // trailing conditions, changes of mind and multi-step requests cannot match.
 export function shortcut(text) {
-  const raw = text.trim()
+  const raw = text.normalize('NFC').trim()
   if (
     /[?？]$/.test(raw) &&
-    !/^(?:(?:could|can|would) you |please |能不能|可以|能否|请|麻烦|帮我)|(?:please|好吗|可以吗)[?？]$/i.test(
+    !/^(?:(?:could|can|would) you |please |能不能|可以|能否|请|麻烦|帮我|দয়া করে |অনুগ্রহ করে |कृपया )|(?:please|好吗|可以吗)[?？]$/i.test(
       raw,
     )
   )
@@ -42,34 +42,151 @@ export function shortcut(text) {
   const s = raw
     .replace(/^(?:could|can|would) you (?:please )?|^please[ ,]+|^(?:¿?puedes |¿?pod[eé]s |¿?podr[ií]as |por favor,? )/i, '')
     .replace(/^(?:能不能|可以|能否)?(?:请|麻烦你?)?(?:帮我)?\s*/, '')
-    .replace(/(?:,? please|,? por favor|好吗|可以吗|一下)?[。.!！?？]?$/i, '')
+    .replace(/^(?:দয়া করে|অনুগ্রহ করে|कृपया)\s+/u, '')
+    .replace(/(?:,? please|,? por favor|好吗|可以吗|一下)?[。.!！?？।॥]?$/i, '')
     .trim()
   const key = shortcuts.find(([pattern]) => pattern.test(s))
   if (key) return { name: 'key', key: key[1] }
-  if (/^(?:清除标注|清空标注|clear marks|limpiar marcas|borrar marcas|limpi[aá] las marcas|borr[aá] las marcas)$/i.test(s)) return { name: 'clear' }
+  if (
+    /^(?:清除标注|清空标注|clear marks|limpiar marcas|borrar marcas|limpi[aá] las marcas|borr[aá] las marcas|(?:সব )?(?:চিহ্ন|দাগ|মার্ক) মুছ(?:ুন|ে ফেলুন)|(?:निशान|मार्क) (?:हटाए[ंँ]|मिटाए[ंँ]|सा\u092B\u093C? करें))$/iu.test(
+      s,
+    )
+  )
+    return { name: 'clear' }
+  const pageFlip = /^(?:请)?(?:把)?(?:页面|网页)?[向往]([上下])(?:翻|拉)(一点点?|一下)?$/.exec(s)
+  if (pageFlip) return { name: 'scroll', dy: (pageFlip[1] === '上' ? -1 : 1) * (pageFlip[2] ? 200 : 380) }
   const dir =
     /^(?:scroll (?:the page )?(up|down|left|right)|(?:desplaza|desplaz[aá]|scrollea|scrolle[aá])(?:r)?(?: (?:hacia |a la )?)?(arriba|abajo|izquierda|derecha)|(?:baja|baj[aá]|sube|sub[ií])(?: la p[aá]gina)?|(?:把页面)?[向往]([上下左右])滚动?)(?:\s*(?:(-?\d+)(?:\s*(?:px|pixels?|p[ií]xeles|像素))?|(一点点?|一小段|a (?:little|bit)|un poco)))?$/i.exec(
       s,
     )
-  if (!dir) return null
-  const distance = Number(dir[4] ?? (dir[5] ? 200 : 380))
-  if (distance < 0) throw Error('滚动距离不能为负数')
-  const verbAxis = /^(?:baja|baj[aá])/i.test(s) ? 'down' : /^(?:sube|sub[ií])/i.test(s) ? 'up' : null
-  const axis = dir[1] ?? dir[2] ?? dir[3] ?? verbAxis
-  if (/^(left|right|izquierda|derecha|左|右)$/i.test(axis)) {
-    return { name: 'scroll', dx: /^(left|izquierda|左)$/i.test(axis) ? -distance : distance }
+  if (dir) {
+    const distance = Number(dir[4] ?? (dir[5] ? 200 : 380))
+    if (distance < 0) throw Error('滚动距离不能为负数')
+    const verbAxis = /^(?:baja|baj[aá])/i.test(s) ? 'down' : /^(?:sube|sub[ií])/i.test(s) ? 'up' : null
+    const axis = dir[1] ?? dir[2] ?? dir[3] ?? verbAxis
+    if (/^(left|right|izquierda|derecha|左|右)$/i.test(axis)) {
+      return { name: 'scroll', dx: /^(left|izquierda|左)$/i.test(axis) ? -distance : distance }
+    }
+    return { name: 'scroll', dy: /^(up|arriba|上)$/i.test(axis) ? -distance : distance }
   }
-  return { name: 'scroll', dy: /^(up|arriba|上)$/i.test(axis) ? -distance : distance }
+  const bnHiDir =
+    /^(?:(?:পেজ|পৃষ্ঠা|पेज|पृष्ठ)\s+)?(নিচে|নীচে|উপরে|ওপরে|বামে|বাঁয়ে|ডানে|ডানদিকে|नीचे|ऊपर|बाएं|बाएँ|दाएं|दाएँ)\s+(?:(?:স্ক্র[োও]?ল|स्क्र[ॉो]ल)\s*(?:করুন|করো|करें|करो|कीजिए)?|যান|जाए[ंँ]|जाओ)(?:\s+(-?\d+)(?:\s*(?:px|pixels?))?)?$/iu.exec(
+      s,
+    )
+  if (!bnHiDir) return null
+  const distance = Number(bnHiDir[2] ?? 380)
+  if (distance < 0) throw Error('滚动距离不能为负数')
+  const axis = bnHiDir[1]
+  if (/^(?:বামে|বাঁয়ে|ডানে|ডানদিকে|बाएं|बाएँ|दाएं|दाएँ)$/u.test(axis)) {
+    return { name: 'scroll', dx: /^(?:বামে|বাঁয়ে|बाएं|बाएँ)$/u.test(axis) ? -distance : distance }
+  }
+  return { name: 'scroll', dy: /^(?:উপরে|ওপরে|ऊपर)$/u.test(axis) ? -distance : distance }
 }
 
 function unquoted(text) {
   return text.replace(/"[^"]*"|“[^”]*”|「[^」]*」/g, '""')
 }
 
+// A restriction can have an object ("do not click Send"). Keep it
+// together as one clause. Only a separate request can supply an edit.
+function clauses(text) {
+  const words = unquoted(text).replace(/(?<=\p{Script=Han})\s+(?=\p{Script=Han})/gu, '')
+    .replace(/\s+/g, ' ').trim()
+  const parts = words.split(/[,，。;；!！…—]+|\.(?=\s|$)/).map(part => part.trim()).filter(Boolean)
+  return { words, parts }
+}
+
+function veto(part) {
+  const clause = stripPolite(part, true)
+  return /^(?:请你?|請)?(?:先|暂时|现在)?(?:别|勿|不要|不用|不许|不可以|禁止|不准|不必|不能|不点|不发|不按|不做|不执行|等下|等一等|等等|稍等|暂停|先停)|^(?:先|暂时)不|别动$/.test(clause) ||
+    /^(?:pause|wait|hold (?:on|off|up)|no|nope|not|never|do not|don['’]?t)\b/i.test(clause)
+}
+
+export function declined(text) {
+  const { words, parts } = clauses(text)
+  // A declined repair vetoes its original action, including when the
+  // target wasn't eligible for automatic speech correction.
+  const repair = words.split(/\b(?:actually|correction)\b|不对/i)
+  if (repair.length > 1) {
+    const tail = clauses(repair.at(-1).replace(/^[\s,，。.!！:：…—]+/, ''))
+    if (tail.parts.length && veto(tail.parts[0])) return true
+  }
+  // ASR can drop a comma or mishear the lead-in to "not yet".
+  if (/\b(?:no(?:pe)?(?:[, ]+thanks)?|not (?:yet|now))(?:,? please)?[.!！。]*$/i.test(words)) return true
+  const last = parts.at(-1)
+  if (parts.length > 1 && /^(?:no(?:pe)?\b|not (?:now|yet)\b|(?:please )?(?:wait|hold off|hold on)\b|稍等|等一下|算了|不用了|请?(?:暂时|先)?别动)/i.test(last))
+    return true
+  return parts.every(part => veto(part) || /^(?:等|谢谢|多谢|please|thanks|thank you|let me think)$/i.test(stripPolite(part, true)))
+}
+
+// Only an unfinished label or reported text can bind the next control
+// word. A complete question like "What did you click" can stand alone.
+export function expectsLabel(text) {
+  const phrase = text.trim().replace(/[。.!！]+$/, '')
+  if (/^(?:(?:what|why|how|did|where|when)\b|为什么|怎么)/i.test(phrase)) return false
+  // Even an action outside the automatic repair grammar can be interrupted.
+  if (phrase.search(/(?:\bactually|\bcorrection|不对)[,，…]?$/i) > 0) return true
+  return /\b(?:click|select|press|tap)(?: on)?(?: the)?(?: button)?$|(?:点击|单击|点一下|选择|选中|按下)(?:按钮)?$/i.test(phrase) ||
+    /\b(?:button|screen) (?:called|named|says|reads)$|(?:写着|显示|名叫)$/i.test(phrase)
+}
+
+// Keep speculation strict. A completed selection may qualify a field
+// to leave unchanged. The planner must still receive the entire request.
+export function withdrawnCommand(text) {
+  const scope = /((?:^|[:：,，]\s*)请?(?:选择|选中)[\p{L}\d ]+[,，;；]\s*\p{L}{0,12}(?:字段|范围|日期|标题|颜色|时间))别动[。！!]?$/u
+  return withdrawn(text.replace(scope, '$1'))
+}
+
 export function withdrawn(text) {
-  return /(?:算了|等等|先别|不要|别点|别动|别滚|取消|停一下|先停|\b(?:never ?mind|do not|don['’]t|cancel|hold on|stop|actually no)\b|(?:^|[^\p{L}])(?:mejor no|cancela|cancel[aá]|espera|esper[aá]|pará|detente|no lo hagas|en realidad no|dej[aá]lo)(?=$|[^\p{L}])|(?:^|[，,;.。!！?？]\s*)para\s*[。.!！?？…]*$)/iu.test(
-    unquoted(text),
+  return /(?:算了|等等|先别|不要|别点|别动|别滚|取消|停一下|先停|থামুন|থামো|বাতিল(?: করুন)?|অপেক্ষা করুন|रुकें|रुको|रुकिए|रद्द करें|कैंसल करें|मत कर(?:ें|ो)|\b(?:never ?mind|do not|don['’]t|cancel|hold on|stop|actually no)\b|(?:^|[^\p{L}])(?:mejor no|cancela|cancel[aá]|espera|esper[aá]|pará|detente|no lo hagas|en realidad no|dej[aá]lo)(?=$|[^\p{L}])|(?:^|[，,;.。!！?？]\s*)para\s*[。.!！?？…]*$)/iu.test(
+    unquoted(text.normalize('NFC')),
   )
+}
+
+function stripPolite(text, voice = false) {
+  const raw = String(text ?? '')
+    .trim()
+    .replace(/[。！!]+$/, '')
+  const trimmed = voice ? raw.replace(/(?<!\.)\.$/, '') : raw
+  return trimmed
+    .replace(/^(?:could|can|would) you (?:please )?|^please[ ,]+/i, '')
+    .replace(/^(?:能不能|可以|能否)?(?:请|麻烦你?)?(?:帮我)?\s*/, '')
+    .replace(/(?:,? please|好吗|可以吗|一下)?[。.!！?？]?$/i, '')
+    .trim()
+}
+
+const SHOW_NUMBERS_RE =
+  /^(?:显示(?:控件)?编号|打开(?:控件)?编号|开启(?:控件)?编号|控件编号|show (?:control )?numbers?|show control labels?|control numbers?)$/i
+const HIDE_NUMBERS_RE =
+  /^(?:隐藏(?:控件)?编号|清除(?:控件)?编号|清空(?:控件)?编号|关闭(?:控件)?编号|hide (?:control )?numbers?|clear (?:control )?numbers?)$/i
+const NUMBER_ACTION_RE =
+  /^(click|double[ -]?click|right[ -]?click|circle|mark|highlight|点击|单击|点一下|双击|右击|右键|圈出|标注|标出)\s*(?:(编号|number|no\.?|num|#)\s*)?(\d+)$/i
+
+export function parseControlNumberCommand(text, { voice = false } = {}) {
+  if (typeof text !== 'string') return null
+  const raw = text.trim()
+  if (!raw) return null
+  if (withdrawn(raw) || /如果|除非|假如|要是|仅当|只在|\b(?:if|unless|when|provided that)\b/i.test(unquoted(raw))) {
+    return null
+  }
+  const s = stripPolite(raw, voice)
+  if (!s) return null
+  if (SHOW_NUMBERS_RE.test(s)) return { name: 'controlNumbers', action: 'show', explicit: true }
+  if (HIDE_NUMBERS_RE.test(s)) return { name: 'controlNumbers', action: 'hide', explicit: true }
+  const match = NUMBER_ACTION_RE.exec(s)
+  if (!match) return null
+  const verb = match[1]
+  const explicit = Boolean(match[2])
+  const number = Number(match[3])
+  if (!Number.isSafeInteger(number)) return null
+  const gesture = /^double|双击/i.test(verb)
+    ? 'doubleClick'
+    : /^right|右击|右键/i.test(verb)
+      ? 'rightClick'
+      : /^(?:click|点击|单击|点一下)/i.test(verb)
+        ? 'click'
+        : 'mark'
+  return { name: 'controlNumber', gesture, number, explicit }
 }
 
 function unquote(value) {
@@ -90,7 +207,7 @@ function annotationColor(text) {
 function single(text, anchors, voice) {
   // ASR can add a final period to a key or label. Keep ellipses, quoted
   // labels and the original text used by dictation intact.
-  const raw = text.trim().replace(/[。！!]+$/, '')
+  const raw = text.normalize('NFC').trim().replace(/[。！!।॥]+$/u, '')
   const s = voice ? raw.replace(/(?<!\.)\.$/, '') : raw
   const fast = shortcut(s)
   if (fast) return [fast]
@@ -98,6 +215,13 @@ function single(text, anchors, voice) {
     throw Error('指令包含撤回或条件，请明确要执行的操作')
   const points = [...s.matchAll(point)].map(([, x, y]) => ({ x: Number(x), y: Number(y) }))
   const [p, end] = points
+  if (!p) {
+    const numbered = parseControlNumberCommand(s, { voice })
+    if (numbered && (!anchors || numbered.name === 'controlNumbers' || numbered.explicit)) {
+      const { explicit: _e, ...cmd } = numbered
+      return [cmd]
+    }
+  }
   const color = annotationColor(s)
   if (/^clear$/i.test(s)) return [{ name: 'clear' }]
   if (/^(输入|type )/i.test(s))
@@ -116,7 +240,7 @@ function single(text, anchors, voice) {
   if (/^(滚动|[往向][上下]滚|scroll)/i.test(s)) throw Error('请指定向上或向下滚动')
   if (!anchors && (!p || /["“「]/.test(s))) {
     const found = s.match(
-      /^(click |double[ -]?click |right[ -]?click |circle |mark |highlight |point to |圈出|标注|点击|单击|双击|右击)\s*(.+)$/i,
+      /^(?:(?:please |请(?:帮我)?\s*|帮我\s*))?(click |double[ -]?click |right[ -]?click |circle |mark |highlight |point to |圈出|标注|标出|点击|单击|双击|右击|右键)\s*(.+)$/i,
     )
     if (found) {
       const raw = found[2].trim()
@@ -125,7 +249,7 @@ function single(text, anchors, voice) {
       if (!label || label.length > 90) throw Error('请提供简短的控件文字')
       const gesture = /^double|双击/i.test(found[1])
         ? 'doubleClick'
-        : /^right|右击/i.test(found[1])
+        : /^right|右击|右键/i.test(found[1])
           ? 'rightClick'
           : /click|点击|单击/i.test(found[1])
             ? 'click'
@@ -237,7 +361,7 @@ export function planLocal(text, anchors, { voice = false } = {}) {
   const plan = parts
     .filter((s) => s.trim())
     .flatMap((s) => single(s, anchors, voice))
-    .map((a) => (a.name === 'locate' ? a : action(a)))
+    .map((a) => (['locate', 'controlNumbers', 'controlNumber'].includes(a.name) ? a : action(a)))
   if (!plan.length || plan.length > 16) throw Error('本地指令需包含 1 到 16 个动作')
   return [...plan, { name: 'done', text: '已完成' }]
 }

@@ -729,7 +729,10 @@ export function validateShortcutMap(
   }
 }
 
-export function normalizeShortcutConfig(raw, { platform = 'darwin' } = {}) {
+export function normalizeShortcutConfig(
+  raw,
+  { platform = 'darwin', activeSlots = VISIBLE_SHORTCUT_SLOTS } = {},
+) {
   const defaults = defaultShortcuts(platform)
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   const rawMap =
@@ -742,15 +745,24 @@ export function normalizeShortcutConfig(raw, { platform = 'darwin' } = {}) {
     const check = validateShortcut(candidate, { platform, slot })
     merged[slot] = check.ok ? check.normalized : defaults[slot]
   }
-  // Ensure persisted config never retains internal conflicts across active slots.
-  const mapCheck = validateShortcutMap(merged, { platform, globalPttEnabled: input.globalPttEnabled === true })
-  if (!mapCheck.ok) {
+  // Ensure persisted config never retains internal conflicts across active slots,
+  // including secondary conflicts introduced when resetting a colliding slot to its default.
+  const slots = Array.isArray(activeSlots) ? activeSlots : VISIBLE_SHORTCUT_SLOTS
+  const globalPttEnabled = input.globalPttEnabled === true
+  for (let pass = 0; pass < slots.length; pass++) {
+    const mapCheck = validateShortcutMap(merged, { platform, activeSlots: slots, globalPttEnabled })
+    if (mapCheck.ok) break
+    let changed = false
     for (const slot of Object.keys(mapCheck.errors)) {
-      merged[slot] = defaults[slot]
+      if (Object.hasOwn(defaults, slot) && merged[slot] !== defaults[slot]) {
+        merged[slot] = defaults[slot]
+        changed = true
+      }
     }
+    if (!changed) break
   }
   return {
-    globalPttEnabled: input.globalPttEnabled === true,
+    globalPttEnabled,
     shortcuts: merged,
   }
 }

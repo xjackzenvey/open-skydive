@@ -1,10 +1,45 @@
-import { withdrawn } from '../src/local.mjs'
+import * as local from '../src/local.mjs'
 
 export function cancelled(text) {
   return (
-    withdrawn(text) ||
+    local.withdrawnCommand(text) ||
+    /^(?:撤销录音|撤回录音|discard (?:this |the )?recording)[。.!！]*$/i.test(text) ||
     /(?:^|[，,。.!！?？\s])(?:请?(?:停|停下|停止|暂停|撤回)(?:操作|执行)?|pause|pausa|paus[aá]|pará|det[eé]n(?:lo|te)?|cancela|cancel[aá])[。.!！?？]*$/iu.test(text)
   )
+}
+
+// Only whole control utterances bypass classification. "Cancel saving" can
+// change one step of an existing task, and "click Stop" can name a button.
+export function localControl(text) {
+  const command = text.normalize('NFC').trim().replace(/\s+/g, ' ').replace(/[。.!！।॥]+$/u, '').trim()
+    .replace(/,? please$/i, '')
+  if (/^(?:请?(?:暂停|先暂停|先等一下|停一下|等一下|等等|先停|先别|别动|(?:先别|不要|别)(?:点击?|滚动?|发送))|(?:please )?(?:pause|wait|hold on|(?:do not|don[’']t) (?:click|send|type|scroll)(?: it| that)?)|অপেক্ষা করুন|রুকুন|रुकिए|थोड़ा रुकें)$/iu.test(command))
+    return 'pause'
+  if (/^(?:请?(?:停|停止|停下|取消)(?:操作|任务|执行)?|(?:please )?(?:stop|cancel)(?: the (?:whole )?task)?(?: now)?|থামুন|থামো|বাতিল(?: করুন)?|रुकें|रुको|रद्द करें|बंद करें)$/iu.test(command))
+    return 'stop'
+}
+
+// Rejecting a draft does not authorize a pending click. Only explicit
+// withdrawals and unambiguous button labels can release the original hold.
+export function recordingIntent(text) {
+  const control = localControl(text)
+  if (control) return control
+  const phrase = text.trim().replace(/\s+/g, ' ').replace(/[。.!！]+$/u, '').trim()
+  if (
+    /^(?:算了|请?(?:撤销|撤回|取消)(?:这段|本次)?录音|never ?mind|(?:please )?(?:cancel|discard) (?:this |the |my )?recording)$/i.test(phrase) ||
+    /^(?:please )?click (?:on )?(?:the )?(?:stop|cancel|pause)(?: button)?$/i.test(phrase)
+  ) return 'discard'
+  // A question, qualifier or mixed command may contain a veto without
+  // being a whole command to stop. Keep the task, retire the approval.
+  const words = phrase.replace(/"[^"]*"|“[^”]*”|「[^」]*」/g, '""')
+  if (
+    cancelled(phrase) || local.declined(phrase) ||
+    (/(?:\bresume|继续)(?: button|按钮)?$/iu.test(words) &&
+      local.expectsLabel(words.replace(/(?:\bresume|继续)(?: button|按钮)?$/iu, ''))) ||
+    /暂停|停止|停下|等一[等下]|稍等|撤销录音|撤回录音|别(?:发|按|输|操作)|\b(?:pause|wait|dont|discard|not yet|hold off)\b/iu.test(words) ||
+    /^(?:请?(?:先|暂时)?(?:别|勿|不许|不可以|禁止)|(?:please[ ,]+)?(?:no|nope|not|never)\b)/iu.test(phrase)
+  )
+    return 'uncertain'
 }
 
 // A recognizer can cut a sentence at a hesitation. Only clear grammatical
@@ -13,6 +48,7 @@ export function unfinished(text) {
   const phrase = text.trim().replace(/[。.!！]$/, '')
   return (
     /(?:[，,、…]|\.{3})$/.test(text) ||
+    phrase.search(/(?:\bactually|\bcorrection|不对)$/i) > 0 ||
     /(?:帮我把|请把|导出为|保存为|然后再?|随后|接着|并且)$/.test(phrase) ||
     /^(?:(?:请|请帮我|帮我)?(?:点击|点一下|圈出|指出|把|打开)|please|(?:please )?(?:click|circle|mark)|por favor|(?:por favor )?(?:haz|hac[eé]|clic|click|pincha|pulsa|puls[aá]|aprieta|apret[aá]|toca|toc[aá]|marca|marc[aá]|encierra|encierr[aá]|abre|abr[ií]))$/i.test(
       phrase,
@@ -75,7 +111,7 @@ function localOnly(label) {
     return false
   if (/\b(?:a|an|the|on|at|to|for|of|is|this|that|el|la|los|las|un|una|en|de|del|al|para|por|con)$/i.test(label)) return false
   const compact = label.replace(/[ -]/g, '')
-  if (withdrawn(label) || clauseZh.test(compact) || sensitiveZh.test(compact)) return false
+  if (local.withdrawn(label) || clauseZh.test(compact) || sensitiveZh.test(compact)) return false
   if (/password|passwd|passcode|token|apikey|secret|login|signin|checkout|payment|contrase[nñ]a|pago|tarjeta/i.test(compact))
     return false
   const words = label.replace(/([a-z])([A-Z])/g, '$1 $2')
@@ -145,7 +181,7 @@ export function voicePreview(text) {
   const esEnd = '(?=$|[^\\p{L}])'
   if (
     !sequence ||
-    withdrawn(text) ||
+    local.withdrawn(text) ||
     new RegExp(`如果|不要|先别|改成|换成|不是|停|取消|等一下|\\b(if|unless|wait|instead|actually|not|stop)\\b|${esWord}(si|salvo|espera|esperá|en realidad|no|para|pará|cancela|cancelá)${esEnd}`, 'iu').test(
       sequence[2],
     )

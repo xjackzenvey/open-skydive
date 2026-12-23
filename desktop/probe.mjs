@@ -3,7 +3,7 @@ import { selectModel } from './config.mjs'
 import { ANTHROPIC_URL } from './anthropic.mjs'
 import { isDeepSeekVisionModel } from './chat-vision.mjs'
 import { probeCodex } from './codex-planner.mjs'
-import { extractGeminiText, geminiEndpoint, isGemini25Flash } from './gemini-vision.mjs'
+import { extractGeminiText, geminiEndpoint, geminiThinkingConfig } from './gemini-vision.mjs'
 
 // A blue square on a light background, generated for the probe.
 const testImageData =
@@ -76,7 +76,7 @@ async function geminiFailure(res) {
   return failure(res.status, true)
 }
 
-async function checkConnection(config, signal, send, { openai, gemini, customChat, localChat }) {
+async function checkConnection(config, signal, send, { openai, gemini, customChat, customResponses, localChat }) {
   const deepseek = !!config.deepseekKey
   const isGemini = Boolean(gemini || config.geminiKey)
   const anthropic = !!config.anthropicKey
@@ -91,7 +91,8 @@ async function checkConnection(config, signal, send, { openai, gemini, customCha
         : chatApi
           ? selectModel(config, 'chat')
           : config
-  const chat = !openai && !isGemini && (deepseek || chatApi || textOnly)
+  const responsesVision = openai || customResponses
+  const chat = !responsesVision && !isGemini && (deepseek || chatApi || textOnly)
   const endpoint = deepseek
     ? new URL('https://api.deepseek.com/chat/completions')
     : isGemini
@@ -106,7 +107,7 @@ async function checkConnection(config, signal, send, { openai, gemini, customCha
   }
   const prompt = 'Reply with OK.'
   let body
-  if (openai) {
+  if (responsesVision) {
     body = {
       model,
       ...(config.effort ? { reasoning: { effort: config.effort } } : {}),
@@ -141,6 +142,7 @@ async function checkConnection(config, signal, send, { openai, gemini, customCha
       ],
     }
   } else if (isGemini) {
+    const thinkingConfig = geminiThinkingConfig(model, { minimal: true })
     body = {
       contents: [
         {
@@ -155,7 +157,7 @@ async function checkConnection(config, signal, send, { openai, gemini, customCha
         temperature: 0,
         maxOutputTokens: 2048,
         responseMimeType: 'application/json',
-        ...(isGemini25Flash(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+        ...(thinkingConfig ? { thinkingConfig } : {}),
       },
     }
   } else if (visionChat) {
@@ -225,19 +227,23 @@ async function checkConnection(config, signal, send, { openai, gemini, customCha
   if (!res.ok) {
     if (isGemini) return await geminiFailure(res)
     await res.body?.cancel()
-    return failure(res.status, openai || deepseek || visionChat)
+    return failure(res.status, responsesVision || deepseek || visionChat)
   }
   // A custom endpoint may serve a login page or an unbounded stream.
   const result = await readBoundedJson(res.body)
   if (!result) return 'invalid'
   const nonempty = (value) => typeof value === 'string' && value.trim().length > 0
-  if (openai) {
+  if (responsesVision) {
     if (result?.status !== 'completed' || !Array.isArray(result.output)) return 'invalid'
     const text = result.output
       .filter((item) => item?.type === 'message' && Array.isArray(item.content))
       .flatMap((item) => item.content)
       .findLast((part) => part?.type === 'output_text' && nonempty(part.text))?.text
-    return imageResult(text)
+    const cleaned =
+      !openai && typeof text === 'string'
+        ? text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
+        : text
+    return imageResult(cleaned)
   }
   if (isGemini) {
     let text
@@ -290,6 +296,7 @@ export async function probeConnection(input, { send = fetch, timeout, codex } = 
   if (input.provider === 'codex') {
     return await probeCodex({
       model: config.codexModel,
+      effort: config.codexEffort,
       image: testImage,
       timeout: timeout ?? 30000,
       ...codex,
@@ -299,14 +306,15 @@ export async function probeConnection(input, { send = fetch, timeout, codex } = 
   const gemini = input.provider === 'gemini'
   const localChat = input.provider === 'ollama' || input.provider === 'lmstudio'
   const customChat = input.provider === 'nvidia' || (input.provider === 'proxy' && input.protocol === 'chat')
+  const customResponses = input.provider === 'proxy' && !customChat && !config.textOnly
   const controller = new AbortController()
   const { signal } = controller
   const timer = setTimeout(
     () => controller.abort(),
-    timeout ?? (openai || gemini || customChat || localChat ? 30000 : 12000),
+    timeout ?? (openai || gemini || customChat || customResponses || localChat ? 30000 : 12000),
   )
   try {
-    return await checkConnection(config, signal, send, { openai, gemini, customChat, localChat })
+    return await checkConnection(config, signal, send, { openai, gemini, customChat, customResponses, localChat })
   } catch {
     if (signal.aborted) return 'timeout'
     return 'network'

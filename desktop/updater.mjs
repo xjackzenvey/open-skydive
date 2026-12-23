@@ -66,7 +66,7 @@ function isWritable(path, access = accessSync) {
   }
 }
 
-function resolveMacBundlePath(execPath) {
+export function resolveMacBundlePath(execPath) {
   const normalized = String(execPath || '')
   const marker = '.app/Contents/MacOS/'
   const idx = normalized.indexOf(marker)

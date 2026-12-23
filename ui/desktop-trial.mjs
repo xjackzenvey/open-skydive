@@ -63,6 +63,7 @@ export function createDesktopTrial({
   let active = false
   let ending = false
   let tearingDown = false
+  let awaitingTrialConfig = false
   let pendingTeardown = null
   let stage = 'setup' // 'setup' | 'dry-run' | 'real' | 'real-succeeded' | 'permission-denied' | 'target-lost'
   let busy = false
@@ -163,6 +164,16 @@ export function createDesktopTrial({
     }
   }
 
+  async function configureTrial(dryRun) {
+    awaitingTrialConfig = true
+    try {
+      return await call('configure', trialConfig(dryRun))
+    } catch (e) {
+      awaitingTrialConfig = false
+      throw e
+    }
+  }
+
   function update() {
     const caps = getCaps() || {}
     const cfg = getCfg() || defaults
@@ -258,7 +269,7 @@ export function createDesktopTrial({
       }
       const cfg = getCfg() || defaults
       if (!cfg.desktop || !cfg.dryRun || String(cfg.displayId ?? '') !== String(selectedDisplayId ?? '') || cfg.region !== trialRegion) {
-        await call('configure', trialConfig(true))
+        await configureTrial(true)
       }
       if (seq !== runSeq) return false
       stage = 'dry-run'
@@ -390,7 +401,7 @@ export function createDesktopTrial({
       }
       const cfg = getCfg() || defaults
       if (!cfg.desktop || cfg.dryRun || cfg.guide) {
-        await call('configure', trialConfig(false))
+        await configureTrial(false)
       }
       if (seq !== runSeq) return false
       const nextCfg = getCfg() || defaults
@@ -522,7 +533,7 @@ export function createDesktopTrial({
         if (stage === 'target-lost') stage = 'setup'
         const cfg = getCfg() || defaults
         if (cfg.desktop) {
-          await call('configure', trialConfig(cfg.dryRun))
+          await configureTrial(cfg.dryRun)
         }
         setStatus(
           en
@@ -543,6 +554,7 @@ export function createDesktopTrial({
     busy = false
     ending = true
     tearingDown = false
+    awaitingTrialConfig = false
     pendingTeardown = null
     realExecuted = false
     previewDy = DEFAULT_SCROLL
@@ -567,6 +579,7 @@ export function createDesktopTrial({
   function enter({ forceSetup = false, waitFor = null } = {}) {
     active = true
     ending = false
+    awaitingTrialConfig = false
     if (forceSetup) {
       realExecuted = false
       stage = 'setup'
@@ -602,6 +615,7 @@ export function createDesktopTrial({
     active = false
     ending = false
     tearingDown = false
+    awaitingTrialConfig = false
     pendingTeardown = null
     document.body.classList.remove('trial-floating')
   }
@@ -624,6 +638,7 @@ export function createDesktopTrial({
 
   function onConfigured(nextCfg) {
     if (!active || ending) {
+      awaitingTrialConfig = false
       document.body.classList.remove('trial-floating')
       return
     }
@@ -633,6 +648,12 @@ export function createDesktopTrial({
       stage = 'setup'
       realExecuted = false
       update()
+      return
+    }
+    const fromTrial = awaitingTrialConfig
+    awaitingTrialConfig = false
+    if (nextCfg?.desktop && !fromTrial) {
+      leaveView()
       return
     }
     if (nextCfg?.desktop) {
@@ -653,7 +674,7 @@ export function createDesktopTrial({
     const cfg = getCfg() || defaults
     if (cfg.desktop) {
       try {
-        await call('configure', trialConfig(cfg.dryRun))
+        await configureTrial(cfg.dryRun)
       } catch (e) {
         setStatus(t(e?.message || String(e)), 'error')
       }
@@ -667,7 +688,7 @@ export function createDesktopTrial({
     const cfg = getCfg() || defaults
     if (cfg.desktop) {
       try {
-        await call('configure', trialConfig(cfg.dryRun))
+        await configureTrial(cfg.dryRun)
       } catch (e) {
         setStatus(t(e?.message || String(e)), 'error')
       }

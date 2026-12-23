@@ -18,6 +18,18 @@ const response = {
 }
 const chat = { choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }] }
 
+test('a keyless loopback probe sends the built-in image without authorization', async () => {
+  const input = { ...draft, baseUrl: 'http://127.0.0.2:8080/v1', protocol: 'chat', token: '' }
+  const send = async (url, init) => {
+    assert.equal(url.href, input.baseUrl + '/chat/completions')
+    assert.equal(new Headers(init.headers).has('Authorization'), false)
+    assert.equal(init.redirect, 'error')
+    assert.match(JSON.parse(init.body).messages[0].content[1].image_url.url, /^data:image\/png;base64,/)
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '{"color":"blue"}' } }] })
+  }
+  assert.equal(await probeConnection(input, { send }), 'vision')
+})
+
 test('a custom Chat Completions connection uses a built-in vision probe', async () => {
   const input = { ...draft, protocol: 'chat', model: 'deepseek-v4.1-flash-1017' }
   const send = async (url, init) => {
@@ -67,29 +79,70 @@ test('a custom Chat Completions connection uses a built-in vision probe', async 
   assert.equal(qwenBody.reasoning_effort, undefined)
 })
 
-test('a probe uses only the selected model, fixed text and draft credentials', async () => {
-  for (const [provider, model, url, reply] of [
-    ['proxy', draft.model, 'https://service.invalid/custom/v1/responses', response],
-    ['proxy', 'deepseek-v4.1-flash', 'https://service.invalid/custom/v1/chat/completions', chat],
-  ]) {
-    const requests = []
-    const send = async (target, init) => {
-      requests.push([target.href, init])
-      return Response.json(reply)
-    }
-    const input = { ...draft, provider, model }
-    const before = structuredClone(input)
-    assert.equal(await probeConnection(input, { send }), 'text')
-    assert.deepEqual(input, before)
-    assert.equal(requests.length, 1)
-    const [[endpoint, init]] = requests
-    assert.equal(endpoint, url)
-    assert.equal(init.redirect, 'error')
+test('a text-only proxy probe uses only the selected model, fixed text and draft credentials', async () => {
+  const requests = []
+  const send = async (target, init) => {
+    requests.push([target.href, init])
+    return Response.json(chat)
+  }
+  const input = { ...draft, provider: 'proxy', model: 'deepseek-v4.1-flash' }
+  const before = structuredClone(input)
+  assert.equal(await probeConnection(input, { send }), 'text')
+  assert.deepEqual(input, before)
+  assert.equal(requests.length, 1)
+  const [[endpoint, init]] = requests
+  assert.equal(endpoint, 'https://service.invalid/custom/v1/chat/completions')
+  assert.equal(init.redirect, 'error')
+  assert.equal(init.headers.Authorization, 'Bearer ' + draft.token)
+  assert.doesNotMatch(init.body, /private|secret|another-model|audio|image|screenshot/)
+  const body = JSON.parse(init.body)
+  assert.equal(body.model, 'deepseek-v4.1-flash')
+  assert.equal(body.messages?.[0].content, 'Reply with OK.')
+})
+
+test('a custom Responses connection tests image and JSON support with a built-in fixture', async () => {
+  const input = { ...draft, protocol: 'responses' }
+  const before = structuredClone(input)
+  const send = async (url, init) => {
+    assert.equal(url.href, 'https://service.invalid/custom/v1/responses')
     assert.equal(init.headers.Authorization, 'Bearer ' + draft.token)
-    assert.doesNotMatch(init.body, /private|secret|another-model|audio|image|screenshot/)
+    assert.equal(init.redirect, 'error')
+    assert.doesNotMatch(init.body, /private|secret|another-model/)
     const body = JSON.parse(init.body)
-    assert.equal(body.model, model)
-    assert.equal(body.messages?.[0].content ?? body.input, 'Reply with OK.')
+    assert.equal(body.model, input.model)
+    assert.equal(body.store, false)
+    assert.equal(body.text.format.type, 'json_object')
+    assert.equal(body.input[0].content[0].type, 'input_text')
+    const image = body.input[0].content[1]
+    assert.equal(image.type, 'input_image')
+    assert.match(image.image_url, /^data:image\/png;base64,iVBOR/)
+    return Response.json({
+      ...response,
+      output: [{ type: 'message', content: [{ type: 'output_text', text: '{"color":"blue"}' }] }],
+    })
+  }
+  assert.equal(await probeConnection(input, { send }), 'vision')
+  assert.deepEqual(input, before)
+  assert.equal(
+    await probeConnection(input, {
+      send: async () =>
+        Response.json({
+          ...response,
+          output: [{ type: 'message', content: [{ type: 'output_text', text: '```json\n{"color":"blue"}\n```' }] }],
+        }),
+    }),
+    'vision',
+  )
+  assert.equal(await probeConnection(input, { send: async () => Response.json(response) }), 'invalid')
+  for (const [status, error] of [
+    [401, 'key'],
+    [403, 'permission'],
+    [404, 'unavailableModel'],
+    [400, 'visionRequest'],
+    [422, 'visionRequest'],
+    [429, 'quota'],
+  ]) {
+    assert.equal(await probeConnection(input, { send: async () => new Response(draft.token, { status }) }), error)
   }
 })
 
@@ -102,6 +155,7 @@ test('OpenAI tests image and JSON support with a built-in fixture on the officia
     assert.doesNotMatch(init.body, /private|secret|another-model/)
     const body = JSON.parse(init.body)
     assert.equal(body.model, input.model)
+    assert.deepEqual(body.reasoning, { effort: 'low' })
     assert.equal(body.store, false)
     assert.equal(body.text.format.type, 'json_object')
     assert.equal(body.input[0].content[0].type, 'input_text')
@@ -146,17 +200,26 @@ test('invalid drafts never fall back to the active service or send a request', a
 
 test('test replies cannot echo credentials, redirects, server messages or unbounded data', async () => {
   for (const [status, result] of [
-    [403, 'access'],
-    [401, 'access'],
+    [403, 'permission'],
+    [401, 'key'],
     [402, 'quota'],
     [429, 'quota'],
-    [404, 'model'],
+    [404, 'unavailableModel'],
+    [400, 'visionRequest'],
     [307, 'model'],
     [503, 'service'],
     [200, 'invalid'],
   ]) {
     const send = async () => new Response(draft.token, { status })
     assert.equal(await probeConnection(draft, { send }), result)
+  }
+  for (const [status, result] of [
+    [403, 'access'],
+    [401, 'access'],
+    [404, 'model'],
+  ]) {
+    const send = async () => new Response(draft.token, { status })
+    assert.equal(await probeConnection({ ...draft, model: 'deepseek-v4.1-flash' }, { send }), result)
   }
   for (const value of [{}, { ...response, status: 'failed' }, { ...response, large: '.'.repeat(65537) }])
     assert.equal(await probeConnection(draft, { send: async () => Response.json(value) }), 'invalid')
@@ -238,8 +301,15 @@ test('Gemini probes the official generateContent endpoint with x-goog-api-key an
     /model ID/,
   )
   assert.equal(sent, false)
-  // Non-2.5-flash Gemini models must not send thinkingConfig (avoids 400 on gemini-2.5-pro / gemini-2.0-flash).
-  for (const model of ['gemini-2.5-pro', 'gemini-2.0-flash']) {
+  // Gemini probe applies minimal/low thinkingLevel only on supported Gemini 4 / Helium models and omits it on legacy models.
+  for (const [model, expectedThinking] of [
+    ['gemini-helium', { thinkingLevel: 'MINIMAL' }],
+    ['gemini-4-hydrogen', { thinkingLevel: 'LOW' }],
+    ['gemini-4-neon', { thinkingLevel: 'LOW' }],
+    ['gemini-4-carbon', { thinkingLevel: 'LOW' }],
+    ['gemini-2.5-pro', undefined],
+    ['gemini-2.0-flash', undefined],
+  ]) {
     let seenConfig
     assert.equal(
       await probeConnection(
@@ -256,7 +326,7 @@ test('Gemini probes the official generateContent endpoint with x-goog-api-key an
       'vision',
     )
     assert.equal(seenConfig.maxOutputTokens, 2048, model)
-    assert.equal(seenConfig.thinkingConfig, undefined, model)
+    assert.deepEqual(seenConfig.thinkingConfig, expectedThinking, model)
   }
   assert.equal(
     await probeConnection(input, {

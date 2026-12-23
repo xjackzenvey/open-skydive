@@ -92,19 +92,26 @@ export function createPlatformKeyStateReader({ platform = process.platform, env 
   throw Error('不支持的平台')
 }
 
-export function loadShortcutPreferences(directory, { platform = process.platform } = {}) {
+export function loadShortcutPreferences(
+  directory,
+  { platform = process.platform, activeSlots = VISIBLE_SHORTCUT_SLOTS } = {},
+) {
   if (!directory) return defaultShortcutConfig(platform)
   try {
     const raw = JSON.parse(readFileSync(join(directory, SHORTCUTS_FILE), 'utf8'))
-    return normalizeShortcutConfig(raw, { platform })
+    return normalizeShortcutConfig(raw, { platform, activeSlots })
   } catch {
     return defaultShortcutConfig(platform)
   }
 }
 
-export function saveShortcutPreferences(directory, prefs, { platform = process.platform } = {}) {
+export function saveShortcutPreferences(
+  directory,
+  prefs,
+  { platform = process.platform, activeSlots = VISIBLE_SHORTCUT_SLOTS } = {},
+) {
   if (!directory) return false
-  const normalized = normalizeShortcutConfig(prefs, { platform })
+  const normalized = normalizeShortcutConfig(prefs, { platform, activeSlots })
   const target = join(directory, SHORTCUTS_FILE)
   const temp = join(directory, '.shortcuts-' + randomUUID() + '.tmp')
   const payload = JSON.stringify(
@@ -433,8 +440,12 @@ export function createShortcutManager({
   handlers = {},
   onChange,
 } = {}) {
+  function activeSlots() {
+    return controlNumbersEnabled() ? [...SHORTCUT_SLOTS] : [...VISIBLE_SHORTCUT_SLOTS]
+  }
+
   const cap = detectGlobalPttCapability({ platform, env })
-  let prefs = loadShortcutPreferences(directory, { platform })
+  let prefs = loadShortcutPreferences(directory, { platform, activeSlots: activeSlots() })
   if (!cap.supported) prefs.globalPttEnabled = false
 
   const registeredBySlot = {
@@ -451,10 +462,6 @@ export function createShortcutManager({
   }
   let saveError = ''
   let suspended = false
-
-  function activeSlots() {
-    return controlNumbersEnabled() ? [...SHORTCUT_SLOTS] : [...VISIBLE_SHORTCUT_SLOTS]
-  }
 
   function unregisterAllCustom() {
     for (const slot of SHORTCUT_SLOTS) {
@@ -569,7 +576,7 @@ export function createShortcutManager({
     suspended = false
     applyRegistrations()
     if (directory) {
-      saveError = saveShortcutPreferences(directory, prefs, { platform })
+      saveError = saveShortcutPreferences(directory, prefs, { platform, activeSlots: activeSlots() })
         ? ''
         : '快捷键设置未能保存到磁盘，重启后可能恢复默认值'
     }
@@ -592,7 +599,7 @@ export function createShortcutManager({
     suspended = false
     applyRegistrations()
     if (directory) {
-      saveError = saveShortcutPreferences(directory, prefs, { platform })
+      saveError = saveShortcutPreferences(directory, prefs, { platform, activeSlots: activeSlots() })
         ? ''
         : '快捷键设置未能保存到磁盘，重启后可能恢复默认值'
     }

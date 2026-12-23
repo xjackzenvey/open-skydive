@@ -29,7 +29,12 @@ jobs:
           cache: npm
       - name: Install locked dependencies without package scripts
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm test
+      - name: Run tests with a virtual display for Electron
+        run: |
+          # Use the runner's Chrome helper with Electron's required permissions in the test directory.
+          node -e "require('electron')"
+          sudo install -o root -g root -m 4755 /opt/google/chrome/chrome-sandbox node_modules/electron/dist/chrome-sandbox
+          SKYDIVE_TEST_SANDBOX=1 xvfb-run -a npm test
       - name: Build the offline canvas and verify both field guides
         run: |
           npm run build:demo -- --docs

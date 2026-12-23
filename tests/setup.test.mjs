@@ -14,9 +14,9 @@ import {
 } from 'node:fs'
 import { tmpdir, devNull } from 'node:os'
 import { join } from 'node:path'
-import { defaultVisionSlot, loadConfig, modelMenu, selectModel } from '../desktop/config.mjs'
+import { defaultVisionSlot, hasExplicitOpenAiKey, loadConfig, modelMenu, selectModel } from '../desktop/config.mjs'
 import { isPrivateNetworkUrl } from '../desktop/chat-vision.mjs'
-import { createSetup } from '../desktop/setup.mjs'
+import { createSetup, createQwenSetup } from '../desktop/setup.mjs'
 
 const base = loadConfig(devNull, {
   BASE_URL: 'https://old.invalid',
@@ -65,6 +65,23 @@ test('a custom Chat Completions connection keeps its vision route after restorin
   assert.equal(model.textOnly, false)
   assert.equal(restored.alternate, null)
   assert(!JSON.stringify(modelMenu(restored)).includes(draft.token))
+})
+
+test('only loopback custom Chat Completions can omit the key, including after restore', (t) => {
+  const { start } = fixture(t)
+  const setup = start()
+  const draft = { ...proxy, protocol: 'chat', token: '' }
+  for (const host of ['localhost', '127.0.0.1', '127.0.0.2', '[::1]']) {
+    setup.save({ ...draft, baseUrl: `http://${host}:8080/v1` })
+    const saved = start().config
+    assert.equal(defaultVisionSlot(saved), 'chat')
+    assert.equal(saved.chatKey, '')
+    assert.equal(modelMenu(saved).chat.local, true)
+  }
+  for (const baseUrl of ['https://localhost.example.org', 'https://127.0.0.1.example.org', 'http://192.168.1.2']) {
+    assert.throws(() => setup.save({ ...draft, baseUrl }), /API key/)
+  }
+  assert.throws(() => setup.save({ ...draft, protocol: 'responses', baseUrl: 'http://localhost' }), /API key/)
 })
 
 test('a custom Chat Completions endpoint allows private HTTP without enabling public HTTP', (t) => {
@@ -481,4 +498,95 @@ test('a retired encrypted provider can be replaced or cleared without migrating 
   assert.equal(mac.config, base)
   mac.clear()
   assert.equal(existsSync(file), false)
+})
+
+test('OpenAI Realtime explicitOpenAiKey is strictly isolated to official OpenAI connections', (t) => {
+  const { start } = fixture(t)
+  const setup = start()
+
+  // Base config has BASE_URL + AUTH_TOKEN + OPENAI_API_KEY -> proxy takes precedence, so NO explicit OpenAI key!
+  assert.equal(hasExplicitOpenAiKey(setup.config), false)
+  assert.equal(setup.config.explicitOpenAiKey, '')
+  assert.equal(modelMenu(setup.config).openaiRealtime, undefined)
+
+  // Explicit official OpenAI provider enables explicitOpenAiKey and advertises openaiRealtime without leaking key.
+  setup.save({ provider: 'openai', model: 'gpt-5-mini', token: 'sk-official-openai-secret', persist: true })
+  const restored = start().config
+  assert.equal(hasExplicitOpenAiKey(restored), true)
+  assert.equal(restored.explicitOpenAiKey, 'sk-official-openai-secret')
+  assert.equal(modelMenu(restored).openaiRealtime?.configured, true)
+  assert.equal(modelMenu(restored).openaiRealtime?.endpoint, 'https://api.openai.com')
+  assert.doesNotMatch(JSON.stringify(modelMenu(restored)), /sk-official-openai-secret/)
+
+  // Switching to Codex, Proxy, Gemini, DeepSeek, Anthropic, OpenRouter, or NVIDIA immediately clears explicitOpenAiKey!
+  for (const input of [
+    { provider: 'codex', model: '', persist: false },
+    { ...proxy, persist: false },
+    { provider: 'gemini', token: 'AIza-secret', model: 'gemini-2.5-flash', persist: false },
+    { provider: 'deepseek', token: 'ds-secret', persist: false },
+    { provider: 'anthropic', token: 'sk-ant-secret', model: 'claude-sonnet-4-5', persist: false },
+    { provider: 'openrouter', token: 'sk-or-secret', model: 'openai/gpt-5', persist: false },
+    { provider: 'nvidia', token: 'nvapi-secret', model: 'nvidia/nemotron-3.5-super-vl-120b-a12b', persist: false },
+  ]) {
+    setup.save(input)
+    assert.equal(hasExplicitOpenAiKey(setup.config), false, `provider=${input.provider}`)
+    assert.equal(setup.config.explicitOpenAiKey, '', `provider=${input.provider}`)
+    assert.equal(modelMenu(setup.config).openaiRealtime, undefined, `provider=${input.provider}`)
+  }
+
+  // Custom OPENAI_BASE_URL or recognized third-party prefixes in OPENAI_API_KEY must NEVER grant explicitOpenAiKey.
+  for (const env of [
+    { OPENAI_BASE_URL: 'https://custom-openai-proxy.invalid/v1', OPENAI_API_KEY: 'sk-proxy-key' },
+    { OPENAI_BASE_URL: 'https://api.openai.com/custom/v1', OPENAI_API_KEY: 'sk-custom-path' },
+    { OPENAI_API_KEY: 'nvapi-test-key-1234' },
+    { OPENAI_API_KEY: 'AIzaSyTestKey123456' },
+    { OPENAI_API_KEY: 'sk-ant-api03-testkey' },
+    { OPENAI_API_KEY: 'sk-or-v1-testkey123' },
+  ]) {
+    const cfg = loadConfig(devNull, env)
+    assert.equal(hasExplicitOpenAiKey(cfg), false)
+    assert.equal(cfg.explicitOpenAiKey, '')
+    assert.equal(modelMenu(cfg).openaiRealtime, undefined)
+  }
+})
+
+const qwen = {
+  destination: 'console', token: 'test-qwen-only', model: 'qwen3.8-omni-flash-realtime', voice: 'Tina', persist: true,
+}
+
+test('Qwen has independent encrypted settings, explicit Mac unlock and temporary overrides', (t) => {
+  const { start, safeStorage, directory } = fixture(t)
+  start().save(proxy)
+  const load = () => createQwenSetup({ directory, safeStorage, base: null, platform: 'darwin' })
+  load().save(qwen)
+  assert(!readFileSync(join(directory, 'qwen-live.json'), 'utf8').includes(qwen.token))
+  const settings = load()
+  assert.equal(settings.status().source, 'locked')
+  assert.equal(settings.config, null)
+  settings.unlock()
+  assert.equal(settings.config.apiKey, qwen.token)
+  assert(!JSON.stringify(settings).includes(qwen.token))
+  settings.save({ ...qwen, token: '', voice: 'Mia', persist: false })
+  assert.equal(settings.config.voice, 'Mia')
+  settings.clear()
+  assert.equal(settings.status().source, 'locked')
+  settings.unlock()
+  assert.equal(settings.config.voice, 'Tina')
+  settings.clear()
+  assert.equal(load().config, null)
+  assert.equal(start().config.token, proxy.token)
+})
+
+test('Qwen rejects key reuse across hosts or workspaces and refuses plaintext persistence', (t) => {
+  const { directory, safeStorage } = fixture(t)
+  const settings = createQwenSetup({ directory, safeStorage, base: null, platform: 'linux' })
+  settings.save(qwen)
+  const other = { ...qwen, destination: 'workspace', workspace: 'ws-a', token: '' }
+  assert.throws(() => settings.save(other))
+  settings.save({ ...other, token: 'new-only' })
+  assert.throws(() => settings.save({ ...other, workspace: 'ws-b' }))
+  assert.throws(() => settings.save({ ...other, workspace: 'ws-a.example' }))
+  safeStorage.isEncryptionAvailable = () => false
+  assert.throws(() => settings.save(qwen))
+  assert.equal(settings.config.apiKey, 'new-only')
 })

@@ -1,9 +1,10 @@
 import { en, lang, pick, t, connectionMessage, probeMessage } from './language.mjs'
 import { createDesktopTrial } from './desktop-trial.mjs'
+import { createMacStart } from './mac-start.mjs'
 import { defaults } from '../src/session.mjs'
-import { phraseMatch, testPhrase } from '../src/voice-test.mjs'
-import { DEFAULT_OPENAI_MODEL } from '../src/openai-models.mjs'
-import { inspectApiKey, providerHost, requiresProviderConfirmation } from '../src/key-detect.mjs'
+import { phraseMatch, testPhraseFor } from '../src/voice-test.mjs'
+import { codexEffortFor, DEFAULT_OPENAI_MODEL, OPENAI_MODELS } from '../src/openai-models.mjs'
+import { inspectApiKey, isLoopbackUrl, providerHost, requiresProviderConfirmation } from '../src/key-detect.mjs'
 import { migrateAskPolicy } from '../src/safety-floor.mjs'
 import { paint } from './art.mjs'
 import { openMic, endMic } from './media.mjs'
@@ -28,6 +29,7 @@ const apiProviderButtons = {
   launchOpenAI: 'openai',
   launchDeepSeek: 'deepseek',
   launchGemini: 'gemini',
+  launchQwen: 'qwen',
   launchNvidia: 'nvidia',
   launchAnthropic: 'anthropic',
   launchOpenRouter: 'openrouter',
@@ -35,7 +37,7 @@ const apiProviderButtons = {
 
 export const LAUNCH_MODELS = {
   openai: DEFAULT_OPENAI_MODEL,
-  gemini: 'gemini-2.5-flash',
+  gemini: 'gemini-helium',
   anthropic: 'claude-sonnet-4-5',
   openrouter: 'anthropic/claude-sonnet-4.5',
   nvidia: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
@@ -45,13 +47,10 @@ const PROVIDER_LABELS = {
   openai: 'OpenAI',
   deepseek: 'DeepSeek',
   gemini: 'Gemini',
+  qwen: 'Qwen Live',
   anthropic: 'Anthropic',
   openrouter: 'OpenRouter',
   nvidia: 'NVIDIA NIM',
-}
-
-function isLoopbackOrigin(url) {
-  return /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:\/|$)/i.test(String(url || ''))
 }
 
 export function hasValidCustomBaseUrl(rawValue) {
@@ -134,7 +133,9 @@ export function saveAskPolicy(policy, storage = localStorage) {
 export function askPolicyNote(policy, { dual = false, migrated = false } = {}) {
   const base =
     policy === 'turbo'
-      ? 'Turbo 仅本次会话生效。单脑模式下，文字指令可自动执行点击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息。语音指令发送消息、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。'
+      ? dual
+        ? 'Turbo 仅本次会话生效（双脑）。在独立定位与低风险复核通过后，文字指令可自动执行点击、双击、右击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息；复核失败绝不降级，语音指令发送消息、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。'
+        : 'Turbo 仅本次会话生效。单脑模式下，文字指令可自动执行点击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息。语音指令发送消息、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。'
       : policy === 'smart'
         ? dual
           ? '智能审批（双脑）：仅在独立定位同意、当前动作获低风险票且画面与焦点仍有效时自动执行；复核失败绝不降级，发送与高风险操作始终确认。'
@@ -207,7 +208,7 @@ export function dualDisclosure(fast, localPlanner = false) {
       : t('同一模型独立核对点击位置，共用密钥，可能额外计费。')
   }
   const name = [fast.name, fast.model].filter(Boolean).join(' · ')
-  const remoteFast = !isLoopbackOrigin(fast.endpoint)
+  const remoteFast = !isLoopbackUrl(fast.endpoint)
   const notice =
     localPlanner && remoteFast
       ? pick(
@@ -254,8 +255,8 @@ export function localAxDisclosure(caps, { area } = {}) {
   const wayland = Boolean(caps?.axTree?.wayland || caps?.linuxSession?.wayland)
   const parts = [
     en
-      ? `Reads visible control names, roles, states and geometry locally inside ${area} via ${backend} without requiring any vision model. Turning this on never enables model sharing and never sends control text, focus, or screenshots to any remote model. Password fields are excluded; turning this off stops the AX worker and clears cached snapshots.`
-      : `通过 ${backend} 仅在本机读取${area}内可见控件的名称、角色、状态与几何位置，无需配置视觉模型。开启本地读取绝不会自动开启向模型共享，也不会将控件文本、焦点信息或截图发往远端模型。密码框始终排除；关闭后立即停止 AX Worker 并清空缓存快照。`,
+      ? `Reads visible control names, roles, states and geometry locally inside ${area} via ${backend} without requiring any vision model. Supports offline control numbers (1–48) and by-name actions. Turning this on never enables model sharing and never sends control text, focus, or screenshots to any remote model. Password fields are excluded; turning this off stops the AX worker and clears cached snapshots.`
+      : `通过 ${backend} 仅在本机读取${area}内可见控件的名称、角色、状态与几何位置，无需配置视觉模型。支持离线控件编号（1–48）和按名称操作。开启本地读取绝不会自动开启向模型共享，也不会将控件文本、焦点信息或截图发往远端模型。密码框始终排除；关闭后立即停止 AX Worker 并清空缓存快照。`,
   ]
   if (wayland) {
     parts.push(
@@ -313,7 +314,7 @@ export function axDisclosure(caps, { modelName, endpoint, area, dual = false } =
 
 // Keep setup separate from the active desktop. Editing the draft, unlocking
 // a key and installing speech must never open a mic or start screen sharing.
-export function createLaunch({ call, connected, settings, practice, micDevice, getCfg, closeSettings }) {
+export function createLaunch({ call, connected, connectQwenText, settings, practice, micDevice, getCfg, closeSettings, refreshSettings, listen }) {
   let caps,
     brain,
     intent = 'apikey',
@@ -339,6 +340,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     selectedDisplayId = null,
     launchRegion = null
 
+  const mac = createMacStart({ call, show, getCaps: () => caps, listen, practice })
   const trial = createDesktopTrial({
     call,
     getCaps: () => caps,
@@ -354,13 +356,28 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
   })
 
   let checkId = 0
-  const phrase = pick(testPhrase.en, testPhrase.zh, testPhrase.en)
-  const phraseHint = pick(
-    `Say “${phrase}”. This local test sends no audio and runs no commands. It stops after 12 seconds.`,
-    `请说「${phrase}」。仅在本机识别，不上传音频，不执行指令，12 秒后自动停止。`,
-    `Di “${phrase}” (el paquete sin conexión predeterminado admite inglés y chino). Esta prueba local no envía audio ni ejecuta comandos. Se detiene en 12 segundos.`,
-  )
-  const missingPack = t('请先安装离线语音包，再测试短语。')
+  let lastPhraseKey = ''
+  const currentSpeechLanguage = () => caps?.speechLanguage || (en ? 'en' : 'zh')
+  const currentSpeechPack = () => caps?.speechPack || 'zh-en'
+  const currentPhrase = () => testPhraseFor(currentSpeechLanguage(), en)
+  const phraseHint = () => {
+    const lang = currentSpeechLanguage()
+    const phrase = currentPhrase()
+    const seconds = currentSpeechPack() === 'multilingual' ? 15 : 12
+    const example = lang === 'auto'
+    return pick(
+      (example ? `Say a short phrase (e.g. “${phrase}”).` : `Say “${phrase}”.`) +
+        ` This local test sends no audio and runs no commands. It stops after ${seconds} seconds.`,
+      (example ? `请说一句短语（如「${phrase}」）。` : `请说「${phrase}」。`) +
+        `仅在本机识别，不上传音频，不执行指令，${seconds} 秒后自动停止。`,
+      (example ? `Di una frase corta (por ejemplo, «${phrase}»).` : `Di «${phrase}».`) +
+        ` Esta prueba local no envía audio ni ejecuta comandos. Se detiene a los ${seconds} segundos.`,
+    )
+  }
+  const missingPack = () =>
+    currentSpeechPack() === 'multilingual'
+      ? t('请先下载或导入多语言离线语音包')
+      : t('请先安装离线语音包，再测试短语。')
   const noSound = t('未检测到声音，请检查静音开关或更换输入设备。')
   const missed = t('没有听到测试短语，请靠近麦克风再说一次。')
 
@@ -390,7 +407,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     if (test) {
       call('voiceTest', { id, stop: true })
       $('checkPhraseLabel').textContent = t('开始测试')
-      $('phraseResult').textContent = message || phraseHint
+      $('phraseResult').textContent = message || (caps?.voice ? phraseHint() : missingPack())
     } else {
       call('testMic', false)
       $('checkMicLabel').textContent = t('开始检测')
@@ -423,7 +440,8 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       if (check !== micCheck) return
       if (!opened) return stopCheck()
       if (check.test) {
-        $('phraseResult').textContent = pick(`Say “${phrase}” now.`, `请说「${phrase}」。`, `Di “${phrase}” ahora.`)
+        const phrase = currentPhrase()
+        $('phraseResult').textContent = pick(`Say “${phrase}” now.`, `请说「${phrase}」。`, `Di «${phrase}» ahora.`)
       } else {
         $('micResult').textContent = t('请说几句话，看看音量条是否移动。')
         check.timer = setTimeout(() => stopCheck(check.heard ? t('已检测到声音，麦克风可用。') : noSound), 6000)
@@ -446,8 +464,14 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       $('phraseResult').textContent = '… ' + data.text
       return
     }
-    const result = phraseMatch(data.text, phrase) ? t('识别正确，本地语音可用。') : missed
-    stopCheck(pick(`“${data.text}” ${result}`, `「${data.text}」${result}`, `“${data.text}” ${result}`))
+    const lang = currentSpeechLanguage()
+    const result =
+      lang === 'auto'
+        ? t('已在本机识别，未触发任何操作。')
+        : phraseMatch(data.text, currentPhrase())
+          ? t('识别正确，本地语音可用。')
+          : missed
+    stopCheck(en ? `“${data.text}” ${result}` : `「${data.text}」${result}`)
   }
 
   async function startCheck(test) {
@@ -461,7 +485,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     try {
       const allowed = test ? await call('voiceTest', { id: check.id }) : await call('testMic', true)
       if (check !== micCheck) return
-      if (allowed === 'missing') return stopCheck(missingPack)
+      if (allowed === 'missing') return stopCheck(missingPack())
       if (!allowed) return stopCheck(t('请先停止当前的语音或桌面控制'))
       if (!test) return capture(check)
     } catch (error) {
@@ -482,8 +506,11 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     if (micCheck?.test || micCheck?.timer) stopCheck()
   })
 
+  let permissionRequest = 0
   async function permissions() {
-    if (!caps?.platform || $('launchDesktop').hidden || compact) return
+    const request = ++permissionRequest
+    const onDesktop = !$('launchDesktop').hidden && !compact
+    if (!caps?.platform || (!onDesktop && ($('settings').hidden || caps.platform !== 'darwin'))) return
     const box = $('launchPermissions')
     if (caps.platform !== 'darwin') {
       box.textContent =
@@ -498,15 +525,43 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
           : t('请让 Open Skydive 与目标应用使用相同的权限级别。')
       return
     }
+    const current = caps
     const access = await call('permissions')
+    if (request !== permissionRequest || current !== caps || !access) return
+    if (caps.axTree?.supported && caps.axTree.trusted !== access.accessibility) {
+      caps.axTree.trusted = access.accessibility
+      if (onDesktop) update()
+      if (!$('settings').hidden) refreshSettings()
+    }
+    const error = $('launchError')
+    if (access.accessibility && error.textContent === t('请在“隐私与安全性 → 辅助功能”中授权当前应用，然后重试'))
+      error.hidden = true
+    if (!onDesktop) return
     box.replaceChildren()
     for (const [name, label] of [['accessibility', '辅助功能'], ['screen', '屏幕录制']]) {
-      const item = document.createElement(access?.[name] ? 'span' : 'button')
-      item.textContent = access?.[name] ? '✓ ' + t(label) : t(label) + ' ↗'
-      if (!access?.[name]) item.onclick = () => call('openSettings', name)
+      const item = document.createElement(access[name] ? 'span' : 'button')
+      item.textContent = access[name] ? '✓ ' + t(label) : t(label) + ' ↗'
+      if (!access[name]) item.onclick = () => call('openSettings', name)
       box.append(item)
     }
-    if (!access?.screen || !access?.accessibility) box.prepend(t('请在系统设置中授权，按提示重启应用。'))
+    if (!access.screen || !access.accessibility) {
+      box.prepend(t('请在系统设置中授权，按提示重启应用。'))
+      const recheck = document.createElement('button')
+      recheck.textContent = t('重新检查')
+      recheck.onclick = permissions
+      box.append(recheck)
+    }
+    if (!access.accessibility && access.canRevealApp) {
+      box.append(pick(
+        'Already enabled? Quit Open Skydive, remove the old Accessibility entry, add this copy and reopen it.',
+        '若辅助功能已开启，请退出 Open Skydive，移除旧授权项，重新添加当前应用后再打开。',
+        'Si ya está activado, cierra Open Skydive, elimina la entrada anterior de Accesibilidad, añade esta copia y vuelve a abrirla.',
+      ))
+      const reveal = document.createElement('button')
+      reveal.textContent = pick('Show this copy in Finder', '在访达中显示当前应用', 'Mostrar esta copia en Finder')
+      reveal.onclick = () => call('revealMacApp')
+      box.append(reveal)
+    }
   }
   window.addEventListener('focus', permissions)
 
@@ -514,9 +569,11 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     stopCheck()
     if (trial.isActive() && name !== 'trial') trial.leaveView()
     cancelPendingCodexOps()
-    $('phraseResult').textContent = caps.voice ? phraseHint : missingPack
+    $('phraseResult').textContent = caps.voice ? phraseHint() : missingPack()
     if (compact && name !== 'compact') call('expand')
     compact = name === 'compact'
+    const macSurface = name === 'intro' || name === 'bar'
+    if (caps.macOnboarding && name === 'welcome') name = 'tools'
     switching = false
     codexLoginConfirmed = false
     document.body.classList.toggle('standby', compact)
@@ -524,21 +581,22 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     $('launchTrial').hidden = name !== 'trial'
     $('launchAudio').hidden = name !== 'voice'
     $('launchDesktop').hidden = !compact && name !== 'desktop'
-    $('launchBack').hidden = name === 'welcome'
+    $('launchBack').hidden = name === 'welcome' || macSurface
     $('launchBack').title = t('返回首页')
-    $('launchPractice').hidden = name === 'voice' || name === 'trial'
+    $('launchPractice').hidden = caps.macOnboarding || name === 'voice' || name === 'trial'
+    if (caps.macOnboarding) mac.render(name)
     clearSecrets()
     $('quickCommand').value = ''
     $('launchError').hidden = true
     $('launchOptions').open = !compact && brain === 'dual'
     resetTest()
-    if (!compact && name && !$('launchLandscape').dataset.drawn) {
+    if (!caps.macOnboarding && !compact && name && !$('launchLandscape').dataset.drawn) {
       paint($('launchLandscape'), 'sea')
       $('launchLandscape').dataset.drawn = 'yes'
     }
     $('launch').scrollTop = document.querySelector('.launchPane').scrollTop = 0
     if (name === 'trial') trial.enter(trialOptions)
-    if (name) {
+    if (name && !macSurface) {
       update()
       permissions()
     }
@@ -548,16 +606,67 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       void trial.end({ exitDesktop: true, notify: true })
       return
     }
-    show(true)
+    if (caps.macOnboarding && (!$('macTools').hidden || !$('launchDesktop').hidden)) mac.start()
+    else show(true)
   }
   $('welcomeTrial').onclick = () => step('trial')
   $('welcomeVoice').onclick = () => step('voice')
-  $('welcomeDesktop').onclick = $('voiceDesktop').onclick = () => step('desktop')
+  $('welcomeDesktop').onclick = $('voiceDesktop').onclick = () => show(true, 'desktop')
 
+  const presets = { openai: OPENAI_MODELS, gemini: [LAUNCH_MODELS.gemini, 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'] }
+  function selectedModel() {
+    return (presets[provider] && $('launchModelId').value.trim()) || LAUNCH_MODELS[provider]
+  }
+  function renderModels(active) {
+    const choices = presets[provider]
+    const input = $('launchModelId')
+    $('launchModels').hidden = !active || !choices
+    if (input.dataset.provider !== provider || !active) {
+      input.value = ''
+      input.dataset.provider = provider
+    }
+    if (!active || !choices) return
+    $('launchModelLabel').textContent = pick('Model', '模型', 'Modelo')
+    input.disabled = busy
+    input.placeholder = LAUNCH_MODELS[provider]
+    const group = $('launchPresets')
+    if (group.dataset.provider !== provider) {
+      group.dataset.provider = provider
+      group.replaceChildren(...choices.map((id) => {
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.textContent = id
+        button.onclick = () => {
+          input.value = id
+          input.oninput()
+        }
+        return button
+      }))
+    }
+    for (const button of group.children) {
+      button.disabled = busy
+      button.setAttribute('aria-pressed', String(selectedModel() === button.textContent))
+    }
+  }
+  $('launchModelId').oninput = () => {
+    $('launchError').hidden = true
+    resetTest()
+    update()
+  }
+  const qwenHost = () => caps.qwenLive?.workspace
+    ? caps.qwenLive.workspace + '.cn-beijing.maas.aliyuncs.com'
+    : 'cn-beijing.maas.qianwenaiapi.com'
+  const qwenDraft = () => ({
+    destination: caps.qwenLive?.workspace ? 'workspace' : 'console',
+    workspace: caps.qwenLive?.workspace || '',
+    model: caps.qwenLive?.model || 'qwen3.8-omni-flash-realtime',
+    voice: caps.qwenLive?.voice || 'Tina',
+    token: $('launchKey').value.trim(),
+  })
   const apiDraft = () => ({
     provider,
     token: $('launchKey').value.trim(),
-    ...(LAUNCH_MODELS[provider] && { model: LAUNCH_MODELS[provider] }),
+    ...(selectedModel() && { model: selectedModel() }),
   })
 
   const customDraft = () => ({
@@ -567,6 +676,8 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     model: $('launchCustomModel').value.trim(),
     token: $('launchCustomKey').value.trim(),
   })
+
+  const keyHost = (name) => name === 'qwen' ? qwenHost() : providerHost(name).replace(/^https?:\/\//, '')
 
   function keyNeedsConfirmation() {
     const det = inspectApiKey($('launchKey').value)
@@ -598,7 +709,8 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
         : '此 sk- 前缀可能属于多个服务商。请先确认目标服务商（确认前不会发送密钥）：'
       const actions = document.createElement('div')
       actions.className = 'keyDetectActions'
-      for (const candidate of det.candidates) {
+      const candidates = provider === 'qwen' ? ['qwen'] : det.candidates
+      for (const candidate of candidates) {
         const btn = document.createElement('button')
         btn.type = 'button'
         btn.disabled = busy
@@ -612,7 +724,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
             $('launchCustomBaseUrl').focus()
           }
         } else {
-          const host = providerHost(candidate).replace(/^https?:\/\//, '')
+          const host = keyHost(candidate)
           btn.textContent = `${PROVIDER_LABELS[candidate]} (${host})`
           btn.onclick = () => {
             provider = candidate
@@ -632,7 +744,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       const suggestedLabel = PROVIDER_LABELS[det.provider] || det.provider
       const suggestedHost = det.endpoint.replace(/^https?:\/\//, '')
       const curLabel = PROVIDER_LABELS[provider] || provider
-      const curHost = providerHost(provider).replace(/^https?:\/\//, '')
+      const curHost = keyHost(provider)
       const text = document.createElement('p')
       text.textContent = en
         ? `Locally recognized as a ${suggestedLabel} key (${suggestedHost}). Confirm destination before sending:`
@@ -676,11 +788,11 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
         : `本地识别为 ${label} 密钥 · 将发往 ${host}`
       return false
     }
-    if (det.kind === 'ambiguous' && confirmedKeyProvider === provider) {
+    if (det.kind === 'ambiguous' && confirmedKeyProvider === provider && provider !== 'qwen') {
       box.hidden = false
       box.dataset.state = 'ok'
       const label = PROVIDER_LABELS[provider] || provider
-      const host = providerHost(provider).replace(/^https?:\/\//, '')
+      const host = keyHost(provider)
       box.textContent = en
         ? `Destination confirmed: ${label} (${host})`
         : `已确认目标服务商：${label}（${host}）`
@@ -1038,6 +1150,12 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     }
   }
 
+  function codexDraft() {
+    const model = caps.connection.codexModel || ''
+    const entry = codexInfo.models?.find((m) => model ? m.id === model : m.isDefault)
+    return { provider: 'codex', model, effort: codexEffortFor(entry, caps.connection.codexEffort) }
+  }
+
   async function runCodexTest() {
     if (busy || !codexLoginConfirmed) return
     busy = true
@@ -1048,7 +1166,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     result.hidden = false
     update()
     try {
-      const code = await call('testConnection', { provider: 'codex', model: '' })
+      const code = await call('testConnection', codexDraft())
       const ok = code === 'vision'
       result.dataset.error = ok ? 'no' : 'yes'
       result.textContent = ok
@@ -1070,8 +1188,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     update()
     try {
       const next = await call('saveConnection', {
-        provider: 'codex',
-        model: '',
+        ...codexDraft(),
         persist: !$('launchCodexRememberRow').hidden && $('launchCodexPersist').checked,
       })
       switching = false
@@ -1239,12 +1356,16 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     const editing = !compact && (needsKey || switching)
     const codexMode = editing && intent === 'codex'
     const keyMode = editing && intent === 'apikey'
+    const qwen = keyMode && provider === 'qwen'
     const localMode = editing && intent === 'local'
     const customMode = editing && intent === 'custom'
+    renderModels(keyMode)
 
     $('modelIntro').hidden = !editing
-    $('launchStart').hidden = !ready && !keyMode && !customMode || switching
-    $('launchOptions').hidden = (!ready && !keyMode && !customMode) || switching
+    const choosingModel = Boolean(caps.macOnboarding && editing)
+    $('launchStart').hidden = qwen || (!ready && !keyMode && !customMode) || switching || choosingModel
+    $('launchDesktop').classList.toggle('connecting', choosingModel)
+    $('launchOptions').hidden = qwen || (!ready && !keyMode && !customMode) || switching
     $('quickCommand').hidden = !compact || !ready
 
     for (const [id, name] of Object.entries(intentButtons)) {
@@ -1255,6 +1376,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       openai: 'OpenAI API 密钥',
       deepseek: 'DeepSeek API 密钥',
       gemini: 'Gemini API 密钥',
+      qwen: pick('Qwen API key', '千问 API 密钥', 'Clave API de Qwen'),
       anthropic: 'Anthropic API 密钥',
       openrouter: 'OpenRouter API 密钥',
       nvidia: 'NVIDIA NIM API 密钥',
@@ -1268,18 +1390,26 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       nvidia: '创建 NVIDIA NIM API 密钥',
     }
     const keyHints = {
-      openai: 'OpenAI · ' + DEFAULT_OPENAI_MODEL + ' · api.openai.com',
+      qwen: 'Qwen Live · ' + qwenHost(),
+      openai: 'OpenAI · ' + selectedModel() + ' · api.openai.com',
       deepseek: t('默认使用 DeepSeek V4.1 Flash。粘贴 DeepSeek 开放平台创建的 API 密钥。'),
-      gemini: 'Gemini · ' + LAUNCH_MODELS.gemini + ' · generativelanguage.googleapis.com',
+      gemini: 'Gemini · ' + selectedModel() + ' · generativelanguage.googleapis.com',
       anthropic: 'Anthropic · ' + LAUNCH_MODELS.anthropic + ' · api.anthropic.com',
       openrouter: 'OpenRouter · ' + LAUNCH_MODELS.openrouter + ' · openrouter.ai',
       nvidia: 'NVIDIA NIM · ' + LAUNCH_MODELS.nvidia + ' · integrate.api.nvidia.com',
     }
     $('launchKeyLabel').textContent = t(keyLabels[provider] || 'OpenAI API 密钥')
+    $('launchCreateKey').hidden = qwen
+    $('launchKey').placeholder = qwen && caps.qwenLive
+      ? pick('Leave blank to use the existing key', '留空使用已配置的密钥', 'Vacío para usar la clave actual')
+      : t('粘贴 API 密钥')
     $('launchCreateKey').textContent = t(createKeyLabels[provider] || '创建 OpenAI API 密钥')
     $('launchKeyHint').textContent = keyHints[provider] || keyHints.openai
-    $('launchTestNote').textContent =
-      provider === 'anthropic' || provider === 'openrouter'
+    $('launchTestNote').textContent = qwen
+      ? pick('Text only. Microphone and screen sharing start off. API fees may apply.',
+        '默认文字对话，麦克风和画面共享关闭。可能产生 API 费用。',
+        'Solo texto. Micrófono y pantalla desactivados. Pueden aplicarse cargos.')
+      : provider === 'anthropic' || provider === 'openrouter'
         ? t('测试会给主模型发送固定短文本，不含画面或声音。可能产生费用。兼容性测试通过只表示能处理测试请求。')
         : t('测试只发送内置图片和固定短文本，可能产生 API 费用。兼容性测试通过只表示能处理测试请求。')
     for (const [id, name] of Object.entries(apiProviderButtons)) {
@@ -1293,11 +1423,20 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     renderCodexPanel(codexMode)
     renderLocalModels(localMode)
 
-    $('rememberRow').hidden = !canPersist
+    $('rememberRow').hidden = qwen ? !caps.qwenConnection?.canPersist || (!!caps.qwenLive && !$('launchKey').value.trim()) : !canPersist
     $('launchCustomRememberRow').hidden = !canPersist
-    $('launchSaveApiKey').hidden = !switching || !keyMode
+    $('launchSaveApiKey').hidden = !keyMode || (!qwen && !switching && !caps.macOnboarding)
+    $('launchSaveApiKey').classList.toggle('qwenConnect', qwen)
+    const unlockQwen = qwen && !caps.qwenLive && caps.qwenConnection?.source === 'locked' && !$('launchKey').value.trim()
+    $('launchSaveApiKey').textContent = unlockQwen
+      ? pick('Unlock and connect', '解锁并连接', 'Desbloquear y conectar')
+      : qwen ? pick('Connect Qwen Live', '连接 Qwen Live', 'Conectar Qwen Live') : t('应用连接')
+    if (unlockQwen) {
+      $('rememberRow').hidden = true
+      $('launchKeyHint').textContent = t('解锁已保存的连接')
+    }
     $('launchCustomApply').hidden = !customMode
-    $('launchFallbackRow').hidden = !editing
+    $('launchFallbackRow').hidden = !editing || !intent
     $('launchCancelSwitch').hidden = !switching
 
     if (caps.platform === 'darwin') {
@@ -1309,7 +1448,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
           t('保存或解锁可能需要允许访问钥匙串。')
     }
 
-    $('launchConnected').hidden = needsKey
+    $('launchConnected').hidden = qwen || needsKey
     $('launchReady').hidden = !ready
     $('launchSwitchConnection').hidden = needsKey || compact || switching
     $('launchUnlock').hidden = !locked
@@ -1350,7 +1489,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
           return span
         }),
       )
-      summary.hidden = chips.length === 0
+      summary.hidden = qwen || chips.length === 0
     }
     const localPlanner = ready && slot === 'chat' && !!model?.local
     $('brainHint').textContent =
@@ -1389,7 +1528,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
             : model?.ollamaCloud
               ? 'Ollama Cloud (' + endpoint + ')'
               : endpoint
-    const canGuide = !switching && (keyMode || customMode || ready)
+    const canGuide = !qwen && !switching && (keyMode || customMode || ready)
     const displays = Array.isArray(caps.displays) ? caps.displays : []
     selectedDisplayId = syncDisplayOptions($('launchDisplay'), caps.displays, selectedDisplayId)
     const missingDisplay = selectedDisplayId === ''
@@ -1420,24 +1559,25 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     else if (guideRequired) $('launchGuide').checked = true
     const guideEnabled = canGuide && $('launchGuide').checked
     const axPlatformReady =
-      !!caps?.axTree?.supported && !switching && (keyMode || customMode || (ready && axSlotSupported(slot, model)))
+      !qwen && !!caps?.axTree?.supported && !switching && (keyMode || customMode || (ready && axSlotSupported(slot, model)))
     const canAx = axPlatformReady && brain === 'single' && !missingDisplay
     $('launchAxRow').hidden = !axPlatformReady
     if (!canAx) $('launchAx').checked = false
     $('launchAxNote').hidden = !axPlatformReady || brain !== 'dual'
     $('launchAxNote').textContent = axPlatformReady && brain === 'dual' ? axDisclosure(caps, { dual: true }) : ''
     const axEnabled = canAx && $('launchAx').checked
-    const canPolicy = !guideEnabled && !switching && (keyMode || customMode || ready)
+    const canPolicy = !qwen && !guideEnabled && !switching && (keyMode || customMode || ready)
     $('launchAskPolicyRow').hidden = !canPolicy
+    const canLaunchTurbo = brain !== 'dual' || (slot !== 'valen' && !!caps?.fastDecider)
     const turboOpt = $('launchAskPolicy').querySelector('[value=turbo]')
-    if (turboOpt) turboOpt.disabled = brain === 'dual'
-    if (brain === 'dual' && $('launchAskPolicy').value === 'turbo') $('launchAskPolicy').value = 'smart'
+    if (turboOpt) turboOpt.disabled = !canLaunchTurbo
+    if (!canLaunchTurbo && $('launchAskPolicy').value === 'turbo') $('launchAskPolicy').value = 'smart'
     const askPolicy = canPolicy ? $('launchAskPolicy').value : 'always'
     const pref = askPolicyPreference()
     $('launchPolicyHint').textContent = canPolicy
       ? askPolicyNote(askPolicy, { dual: brain === 'dual', migrated: pref.migrated && askPolicy === pref.policy })
       : ''
-    $('launchDisclosure').hidden = switching || (!ready && !keyMode && !customMode)
+    $('launchDisclosure').hidden = qwen || switching || (!ready && !keyMode && !customMode)
     const modelLabel = ready ? model?.model || recipient : recipient
     const clickFocusNote = wayland
       ? t('Wayland 指针操作会移动系统光标，无法自动归位，键盘输入已禁用。')
@@ -1449,10 +1589,11 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       : slot === 'codex'
         ? pick('Uses your Codex plan.', '使用你的 Codex 账号额度。', 'Usa tu cuota de Codex.')
         : pick('API fees may apply.', '可能计费。', 'Pueden aplicarse cargos de API.')
+    const sharesPartials = !axEnabled && currentSpeechPack() === 'zh-en'
     const shared = pick(
-      `Audio stays local. ${recipient} receives ${axEnabled ? '' : 'partial transcripts, '}commands, recent actions and images of ${launchArea}. ${endpointNote}`,
-      `语音在本机识别。${recipient} 接收${axEnabled ? '' : '转写片段、'}指令、近期操作和${launchArea}截图。${endpointNote}`,
-      `El audio se queda local. ${recipient} recibe ${axEnabled ? '' : 'fragmentos transcritos, '}comandos, acciones recientes e imágenes de ${launchArea}. ${endpointNote}`,
+      `Microphone audio stays local with offline speech recognition. ${recipient} receives ${sharesPartials ? 'partial transcripts, ' : ''}transcribed and typed commands, recent actions and images of ${launchArea}. ${endpointNote}`,
+      `离线识别时，麦克风音频留在本机。${recipient} 接收${sharesPartials ? '转写片段、' : ''}语音转写和键入的指令、近期操作和${launchArea}截图。${endpointNote}`,
+      `Con el reconocimiento sin conexión, el audio del micrófono se queda en el dispositivo. ${recipient} recibe ${sharesPartials ? 'transcripciones parciales, ' : ''}comandos transcritos y escritos, acciones recientes e imágenes de ${launchArea}. ${endpointNote}`,
     )
     const controlNote = guideEnabled
       ? en
@@ -1481,23 +1622,27 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       guideEnabled || axEnabled || switching || (needsKey ? !keyMode || provider !== 'deepseek' : slot !== 'deepseek')
     if ($('launchPrelocateRow').hidden) $('launchPrelocate').checked = false
 
-    const hasKey = !!$('launchKey').value.trim()
+    const enteredKey = !!$('launchKey').value.trim()
+    const hasKey = enteredKey || (qwen && !!caps.qwenLive)
+    const localChat = $('launchCustomProtocol').value === 'chat' && isLoopbackUrl($('launchCustomBaseUrl').value)
+    $('launchCustomKey').placeholder = localChat ? pick('Optional', '可选', 'Opcional') : t('粘贴 API 密钥')
     const customReadyToSend =
       hasValidCustomBaseUrl($('launchCustomBaseUrl').value) &&
       !!$('launchCustomModel').value.trim() &&
-      !!$('launchCustomKey').value.trim() &&
+      (localChat || !!$('launchCustomKey').value.trim()) &&
       !needsCustomConfirm
     if (missingDisplay) {
+      if (qwen) $('launchDisplayRow').hidden = false
       $('launchDisclosure').textContent = en
         ? 'Select a display to continue. Screen sharing is paused.'
         : '请重新选择要共享的屏幕。'
     }
     $('launchStart').disabled =
-      busy ||
+      busy || choosingModel || qwen ||
       missingDisplay ||
       (!ready && !((keyMode && hasKey && !needsKeyConfirm) || (customMode && customReadyToSend)))
-    $('launchTest').disabled = busy || !hasKey || needsKeyConfirm
-    $('launchSaveApiKey').disabled = busy || !hasKey || needsKeyConfirm
+    $('launchTest').disabled = busy || !enteredKey || needsKeyConfirm
+    $('launchSaveApiKey').disabled = busy || (!hasKey && !unlockQwen) || needsKeyConfirm || (qwen && missingDisplay)
     $('launchCustomTest').disabled = busy || !customReadyToSend
     $('launchCustomApply').disabled = busy || !customReadyToSend
 
@@ -1539,16 +1684,32 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     $('launchLocalScan').disabled = busy || localScanning
     $('launchAx').disabled = busy || !canAx
     $('launchAskPolicy').disabled = busy || missingDisplay
-    if ($('checkPhrase').disabled !== !caps.voice) {
-      $('phraseResult').textContent = caps.voice ? phraseHint : missingPack
+    const speechLang = currentSpeechLanguage()
+    const speechPack = currentSpeechPack()
+    if ($('launchSpeechLang').value !== speechLang) $('launchSpeechLang').value = speechLang
+    if ($('launchSpeechPack').value !== speechPack) $('launchSpeechPack').value = speechPack
+    const phraseKey = `${Boolean(caps.voice)}:${speechPack}:${speechLang}`
+    if ($('checkPhrase').disabled !== !caps.voice || (!micCheck && phraseKey !== lastPhraseKey)) {
+      $('phraseResult').textContent = caps.voice ? phraseHint() : missingPack()
       $('checkPhrase').disabled = !caps.voice
+      lastPhraseKey = phraseKey
     }
+    const sizeLabel = speechPack === 'multilingual' ? '198 MB' : '134 MB'
+    $('launchSpeechNote').textContent = speechPack === 'multilingual'
+      ? pick(
+          'Whisper Base + Silero VAD recognizes Bengali, Hindi, Chinese and English locally. For offline import, put silero_vad.onnx next to the .tar.bz2 file. A connected remote model may receive transcripts and screenshots.',
+          'Whisper Base + Silero VAD 在本机识别孟加拉语、印地语、中文和英文。离线导入时请将 silero_vad.onnx 与 .tar.bz2 归档放在同一目录。连接远程模型后，转写文字和画面可能发给该模型。',
+          'Whisper Base + Silero VAD reconoce bengalí, hindi, chino e inglés en el dispositivo. Para importar sin conexión, coloca silero_vad.onnx junto al archivo .tar.bz2. El modelo remoto conectado puede recibir transcripciones y capturas.',
+        )
+      : t(caps.voice && caps.voiceSource === 'bundled'
+          ? '已内置中英语音包，断网即可离线使用。'
+          : '从 GitHub 下载并校验，或导入本地 .tar.bz2 离线归档，安装后可离线使用。')
     if (!voiceState) return
     const loading = voiceState === 'loading' || voiceState === 'importing'
     const failed = voiceState === 'failed' || voiceState === 'importFailed'
     $('launchVoice').hidden = caps.voice || loading || !caps.canInstallVoice
     $('launchImportVoice').hidden = caps.voice || loading || !caps.canInstallVoice
-    $('launchVoice').textContent = voiceState === 'failed' ? t('重新下载') : pick('Download', t('下载语音包'), 'Descargar') + ' · 134 MB'
+    $('launchVoice').textContent = voiceState === 'failed' ? t('重新下载') : pick('Download', t('下载语音包'), 'Descargar') + ' · ' + sizeLabel
     $('launchVoice').title = t('从 GitHub 下载，仅用文字可跳过')
     $('launchImportVoice').title = t('选择本地已下载的 .tar.bz2 语音归档，校验 SHA-256 后离线安装')
     $('launchVoiceState').hidden = !$('launchVoice').hidden && !failed
@@ -1566,13 +1727,6 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
                 : '请检查语音包路径',
     )
     $('launchVoiceState').dataset.ready = String(!!caps.voice)
-    if ($('launchSpeechNote')) {
-      $('launchSpeechNote').textContent = t(
-        caps.voice && caps.voiceSource === 'bundled'
-          ? '已内置中英语音包，断网即可离线使用。'
-          : '从 GitHub 下载并校验，或导入本地 .tar.bz2 离线归档，安装后可离线使用。',
-      )
-    }
   }
 
   function resetTest() {
@@ -1586,7 +1740,8 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     document.body.classList.toggle('starting', visible)
     $('launchSettings').hidden = $('launch').hidden = !visible
     $('home').hidden = visible
-    intent = 'apikey'
+    intent = caps.macOnboarding && page === 'desktop' ? null : 'apikey'
+    $('launchModelId').value = ''
     provider = 'openai'
     switching = false
     codexLoginConfirmed = false
@@ -1635,8 +1790,6 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     const axTree = !$('launchAxRow').hidden && !$('launchAx').disabled && $('launchAx').checked
     const selectedPolicy =
       !guide && !$('launchAskPolicyRow').hidden ? $('launchAskPolicy').value : 'always'
-    const askPolicy = brain === 'dual' && selectedPolicy === 'turbo' ? 'smart' : selectedPolicy
-    const savePolicy = !guide && !$('launchAskPolicyRow').hidden && (askPolicy === 'always' || askPolicy === 'smart')
     const command = compact && !unlock && $('quickCommand').value.trim()
     $('launchError').hidden = true
     update()
@@ -1673,6 +1826,9 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       }
       const modelSlot = caps.defaultVisionSlot
       if (!modelSlot || selectedDisplayId === '') return
+      const canLaunchTurbo = brain !== 'dual' || (modelSlot !== 'valen' && !!caps?.fastDecider)
+      const askPolicy = !canLaunchTurbo && selectedPolicy === 'turbo' ? 'smart' : selectedPolicy
+      const savePolicy = !guide && !$('launchAskPolicyRow').hidden && (askPolicy === 'always' || askPolicy === 'smart')
       await call('configure', {
         desktop: true,
         mode: 'vision',
@@ -1695,6 +1851,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       if (command) await call('submit', command)
     } catch (e) {
       if (compact) step('desktop')
+      else if (caps.platform === 'darwin') permissions()
       $('launchError').textContent = connectionMessage(e.message)
       $('launchError').hidden = false
     } finally {
@@ -1734,7 +1891,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
   $('launchAx').onchange = () => update()
   $('launchAskPolicy').onchange = () => update()
   $('launchKey').oninput = () => {
-    confirmedKeyProvider = null
+    confirmedKeyProvider = provider === 'qwen' && /^sk-ws-/.test($('launchKey').value.trim()) ? 'qwen' : null
     $('launchError').hidden = true
     resetTest()
     update()
@@ -1782,14 +1939,21 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     result.hidden = false
     update()
     try {
+      if (provider === 'qwen') {
+        const ok = await call('testQwen', qwenDraft())
+        result.dataset.error = ok ? 'no' : 'yes'
+        result.textContent = ok ? pick('Connected successfully', '测试连接成功', 'Conexión correcta')
+          : pick('Check your key and endpoint.', '连接失败，请检查密钥和接入点。', 'Revisa la clave y el servidor.')
+        return
+      }
       const code = await call('testConnection', apiDraft())
       const ok = code === 'vision' || (code === 'text' && (provider === 'anthropic' || provider === 'openrouter'))
       result.dataset.error = ok ? 'no' : 'yes'
       result.textContent =
         code === 'vision'
-          ? t(switching ? '图片测试通过。点“应用连接”继续。' : '图片测试通过。可以开启桌面控制。')
+          ? t(switching || caps.macOnboarding ? '图片测试通过。点“应用连接”继续。' : '图片测试通过。可以开启桌面控制。')
           : ok
-            ? t(switching ? '主模型已回复。点“应用连接”继续。' : '主模型已回复。可以开启桌面控制。')
+            ? t(switching || caps.macOnboarding ? '主模型已回复。点“应用连接”继续。' : '主模型已回复。可以开启桌面控制。')
             : probeMessage(code, provider)
     } catch (e) {
       result.dataset.error = 'yes'
@@ -1799,7 +1963,35 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       update()
     }
   }
+  async function connectQwen() {
+    if (busy || keyNeedsConfirmation() || selectedDisplayId === '') return
+    busy = true
+    $('launchError').hidden = true
+    update()
+    try {
+      const draft = qwenDraft()
+      if (draft.token || !caps.qwenLive) {
+        const next = draft.token
+          ? await call('saveQwen', { ...draft, persist: !$('rememberRow').hidden && $('launchPersist').checked })
+          : await call('unlockQwen')
+        clearSecrets()
+        connected(next)
+      }
+      await call('configure', {
+        desktop: true, mode: 'qwen-live', displayId: selectedDisplayId, region: launchRegion,
+        speed: 'fast', brain: 'single', askPolicy: 'always', moveTakeover: preferredMoveTakeover(),
+      })
+      if (getCfg().mode === 'qwen-live') await connectQwenText()
+    } catch (e) {
+      $('launchError').textContent = connectionMessage(e.message)
+      $('launchError').hidden = false
+    } finally {
+      busy = false
+      update()
+    }
+  }
   $('launchSaveApiKey').onclick = () => {
+    if (provider === 'qwen') return connectQwen()
     if (!$('launchKey').value.trim() || keyNeedsConfirmation()) return
     saveInlineConnection(apiDraft(), !$('rememberRow').hidden && $('launchPersist').checked)
   }
@@ -1813,12 +2005,13 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     result.hidden = false
     update()
     try {
-      const code = await call('testConnection', customDraft())
+      const draft = customDraft()
+      const code = await call('testConnection', draft)
       const ok = code === 'vision' || code === 'text'
       result.dataset.error = ok ? 'no' : 'yes'
       result.textContent = ok
         ? t('兼容性测试通过（仅表示能处理测试请求）。确认后即可切换或保存连接。')
-        : probeMessage(code, 'proxy')
+        : probeMessage(code, 'proxy', draft.protocol)
     } catch (e) {
       result.dataset.error = 'yes'
       result.textContent = connectionMessage(e.message)
@@ -1874,6 +2067,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
   }
   $('launchReselectIntent').onclick = () => {
     cancelPendingCodexOps()
+    if (caps.macOnboarding) intent = null
     clearSecrets()
     resetTest()
     update()
@@ -1882,6 +2076,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
   $('launchFallbackTrial').onclick = openTrial
   $('launchDemo').onclick = $('voiceTry').onclick = $('launchPractice').onclick = (event) => {
     show(false)
+    if (caps.macOnboarding) void call('macSurface', 'studio')
     practice(event.currentTarget === $('launchDemo'))
   }
 
@@ -1941,7 +2136,8 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     }
   }
 
-  $('launchSettings').onclick = () =>
+  $('launchSettings').onclick = () => {
+    if (!$('launchCredentials').hidden && provider === 'qwen') return openSettings(null, 'qwen-live')
     openSettings(
       $('launchReady').hidden ? null : caps.defaultVisionSlot,
       intent === 'codex'
@@ -1952,6 +2148,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
             ? 'proxy'
             : provider,
     )
+  }
   function openTrial() {
     closeSettings?.()
     const needsTeardown = Boolean(getCfg?.()?.desktop && !trial.isActive())
@@ -1964,6 +2161,8 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
 
   return {
     show,
+    startMac: mac.start,
+    permissions,
     openKeylessTrial: openTrial,
     isTrialActive: () => trial.isActive(),
     stopTrial: trial.stop,

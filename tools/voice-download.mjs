@@ -96,11 +96,18 @@ function responseSize(headers) {
 
 export async function probeSource(
   source,
-  { fetchImpl = fetch, timeoutMs = PROBE_TIMEOUT_MS, sampleBytes = PROBE_BYTES } = {},
+  { fetchImpl = fetch, timeoutMs = PROBE_TIMEOUT_MS, sampleBytes = PROBE_BYTES, signal } = {},
 ) {
+  if (signal?.aborted) throw Error('下载已取消')
   const started = Date.now()
   const controller = new AbortController()
   let timedOut = false
+  let canceled = false
+  const onAbort = () => {
+    canceled = true
+    controller.abort()
+  }
+  signal?.addEventListener?.('abort', onAbort, { once: true })
   const timer = setTimeout(() => {
     timedOut = true
     controller.abort()
@@ -136,10 +143,12 @@ export async function probeSource(
     const elapsedMs = Math.max(1, Date.now() - started)
     return { ...source, ok: true, total, bytes, elapsedMs, bytesPerSecond: bytes / (elapsedMs / 1000) }
   } catch (error) {
+    if (canceled || signal?.aborted) throw Error('下载已取消')
     if (timedOut) throw Error('连接超时')
     throw error
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener?.('abort', onAbort)
   }
 }
 
@@ -159,26 +168,40 @@ export async function resolveVoiceSources(url, options = {}) {
     timeoutMs = PROBE_TIMEOUT_MS,
     sampleBytes = PROBE_BYTES,
     minDirectBytesPerSecond = MIN_DIRECT_BYTES_PER_SECOND,
+    signal,
   } = options
+  if (signal?.aborted) throw Error('下载已取消')
   const sources = voiceSources(url, env)
   // A single source needs no speed comparison. It may not support Range requests.
   if (sources.length === 1) return { probes: [], ranked: sources }
   const probes = await Promise.all(
     sources.map(async (source) => {
       try {
-        return await probeSource(source, { fetchImpl, timeoutMs, sampleBytes })
+        return await probeSource(source, { fetchImpl, timeoutMs, sampleBytes, signal })
       } catch (error) {
         return { ...source, ok: false, error }
       }
     }),
   )
+  if (signal?.aborted) throw Error('下载已取消')
   return { probes, ranked: rankSources(probes, { minDirectBytesPerSecond }) }
 }
 
-async function downloadFile(url, file, { fetchImpl, log, onProgress, idleTimeoutMs, expectedSha256 }) {
+async function downloadFile(
+  url,
+  file,
+  { fetchImpl, log, onProgress, idleTimeoutMs, expectedSha256, maxBytes = MAX_BYTES, signal },
+) {
+  if (signal?.aborted) throw Error('下载已取消')
   const hash = createHash('sha256')
   const controller = new AbortController()
   let stalled = false
+  let canceled = false
+  const onAbort = () => {
+    canceled = true
+    controller.abort()
+  }
+  signal?.addEventListener?.('abort', onAbort, { once: true })
   let timer
   const arm = () => {
     clearTimeout(timer)
@@ -189,24 +212,27 @@ async function downloadFile(url, file, { fetchImpl, log, onProgress, idleTimeout
   }
   let reader, handle
   let received = 0
+  const maxMiB = Math.round(maxBytes / (1024 * 1024))
   arm()
   try {
     const response = await fetchArchive(fetchImpl, url, controller.signal)
     const total = responseSize(response.headers)
     reader = response.body?.getReader?.()
     if (!reader) throw new VoiceSourceError('响应没有内容')
-    if (total > MAX_BYTES) throw new VoiceSourceError('语音包超过 256 MiB 上限')
+    if (total > maxBytes) throw new VoiceSourceError(`语音包超过 ${maxMiB} MiB 上限`)
     handle = await open(file, 'w')
     let loggedAt = Date.now()
     for (;;) {
+      if (canceled || signal?.aborted) throw Error('下载已取消')
       arm()
       const { value, done } = await reader.read().catch(() => {
+        if (canceled || signal?.aborted) throw Error('下载已取消')
         throw new TransientFailure('下载中断')
       })
       arm()
       if (done) break
       if (!value?.byteLength) continue
-      if (received + value.byteLength > MAX_BYTES) throw new VoiceSourceError('语音包超过 256 MiB 上限')
+      if (received + value.byteLength > maxBytes) throw new VoiceSourceError(`语音包超过 ${maxMiB} MiB 上限`)
       if (total != null && received + value.byteLength > total) throw new VoiceSourceError('响应大小超过预期')
       let offset = 0
       while (offset < value.byteLength) {
@@ -229,10 +255,12 @@ async function downloadFile(url, file, { fetchImpl, log, onProgress, idleTimeout
     if (hash.digest('hex') !== expectedSha256) throw new VoiceSourceError('语音模型校验失败')
     return received
   } catch (error) {
+    if (canceled || signal?.aborted) throw Error('下载已取消')
     if (stalled && error instanceof TransientFailure) throw new TransientFailure('下载超时')
     throw error
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener?.('abort', onAbort)
     try {
       await reader?.cancel?.()
     } catch {}
@@ -254,23 +282,36 @@ export async function downloadVoiceArchive({
   idleTimeoutMs = IDLE_TIMEOUT_MS,
   probeTimeoutMs = PROBE_TIMEOUT_MS,
   minDirectBytesPerSecond = MIN_DIRECT_BYTES_PER_SECOND,
+  maxBytes = MAX_BYTES,
+  signal,
 } = {}) {
   if (typeof expectedSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(expectedSha256)) {
     throw Error('语音包缺少有效的 SHA-256 校验值')
   }
+  if (signal?.aborted) throw Error('下载已取消')
   const { probes, ranked } = await resolveVoiceSources(url, {
     env,
     fetchImpl,
     timeoutMs: probeTimeoutMs,
     minDirectBytesPerSecond,
+    signal,
   })
   if (!ranked.length) {
     const detail = probes.map((probe) => `${probe.label}: ${probe.error?.message ?? '不可用'}`).join('; ')
     throw new VoiceSourceError('无法连接 GitHub 或镜像' + (detail ? `（${detail}）` : ''))
   }
-  const options = { fetchImpl, log, onProgress, idleTimeoutMs, expectedSha256: expectedSha256.toLowerCase() }
+  const options = {
+    fetchImpl,
+    log,
+    onProgress,
+    idleTimeoutMs,
+    expectedSha256: expectedSha256.toLowerCase(),
+    maxBytes,
+    signal,
+  }
   const failures = []
   for (const source of ranked) {
+    if (signal?.aborted) throw Error('下载已取消')
     const speed = source.bytesPerSecond ? `，约 ${(source.bytesPerSecond / 1048576).toFixed(1)} MB/s` : ''
     log(`语音包下载: ${source.label}${speed}`)
     for (let attempt = 0; ; attempt++) {
@@ -279,6 +320,7 @@ export async function downloadVoiceArchive({
         return source
       } catch (error) {
         await rm(file, { force: true })
+        if (signal?.aborted) throw Error('下载已取消')
         if (!(error instanceof VoiceSourceError)) throw error
         // Try another source immediately if available. Retry transient errors only.
         if (ranked.length === 1 && error instanceof TransientFailure && attempt < 2) {

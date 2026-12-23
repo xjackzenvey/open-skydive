@@ -83,6 +83,17 @@ export function submitLiveProposal(session, entry) {
       'abort',
       () => {
         if (session.task?.live === entry) session.stop(undefined, 'cancelled')
+        const acted = Array.isArray(entry.executedActions) && entry.executedActions.some(isLiveInput)
+        if (entry.inputStarted || acted) {
+          resolve({
+            status: 'unknown',
+            reason: entry.inputStarted ? 'interrupted_in_flight' : 'interrupted_after_action',
+            executed: acted,
+            uncertain: true,
+            executedActions: entry.executedActions ?? [],
+          })
+          return
+        }
         resolve({ status: 'cancelled', reason: 'cancelled', executed: false })
       },
       { once: true },

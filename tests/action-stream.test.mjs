@@ -695,3 +695,69 @@ test('buffered read-only reviewer retries once on transient 502/503/504 while no
   )
   assert.equal(normalCalls, 1)
 })
+
+test('compatible chat SSE handles gateway metadata chunks, empty or uppercase finish_reason, text parts, and clean EOF after stop', async () => {
+  const provider = { chatUrl: 'http://localhost/v1/chat/completions', model: 'agnes-3.0-flash' }
+  const activity = new Activity()
+  const seen = []
+  const gatewayStream =
+    'data: {"id":"","choices":[]}\n\n' +
+    'data: {"id":"req-1","choices":[{"index":0,"delta":{"role":"assistant","content":[{"type":"text","text":' +
+    JSON.stringify(first) +
+    '}]},"finish_reason":""}]}\n\n' +
+    'data: {"id":"req-1","choices":[{"index":0,"delta":{"content":"]}"},"finish_reason":"STOP"}]}\n\n' +
+    'data: {"id":"","choices":[],"usage":{"prompt_tokens":15,"completion_tokens":6}}\n\n'
+
+  const plan = await planChatVision(
+    provider,
+    { ...task, activity, onStreamAction: (a) => seen.push(a) },
+    image,
+    new AbortController().signal,
+    () => sse(gatewayStream),
+  )
+  assert.deepEqual(plan, [click])
+  assert.deepEqual(seen, [click])
+  assert.deepEqual(activity.report().tokens, { input: 15, output: 6, total: 21 })
+
+  // Trailing [DONE] without a final blank line and uppercase END_TURN also succeed.
+  const noTrailingBlank =
+    'data: {"id":"req-2","choices":[{"index":0,"delta":{"content":' +
+    JSON.stringify(body) +
+    '},"finish_reason":"END_TURN"}]}\n\ndata: [DONE]'
+  assert.deepEqual(
+    await planChatVision(provider, task, image, new AbortController().signal, () => sse(noTrailingBlank)),
+    [click],
+  )
+
+  // Security invariants remain enforced: truncated EOF, conflicting non-empty IDs, non-string finish_reason, and invalid part arrays reject.
+  for (const [bad, noPreview] of [
+    ['data: {"id":"req-3","choices":[{"index":0,"delta":{"content":' + JSON.stringify(body) + '},"finish_reason":""}]}\n\n', false],
+    [
+      'data: {"id":"req-3","choices":[{"index":0,"delta":{"content":' +
+        JSON.stringify(first) +
+        '},"finish_reason":null}]}\n\n' +
+        'data: {"id":"req-4","choices":[{"index":0,"delta":{"content":"]}"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      false,
+    ],
+    [
+      'data: {"id":"req-5","choices":[{"index":0,"delta":{"content":[{"type":"text","text":' +
+        JSON.stringify(first) +
+        '},{"type":"tool_use","text":"x"}]},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      true,
+    ],
+    ['data: {"id":"req-6","choices":[{"index":0,"delta":{"content":' + JSON.stringify(body) + '},"finish_reason":2}]}\n\ndata: [DONE]\n\n', true],
+  ]) {
+    const previews = []
+    await assert.rejects(
+      planChatVision(
+        provider,
+        { ...task, onStreamAction: (a) => previews.push(a) },
+        image,
+        new AbortController().signal,
+        () => sse(bad),
+      ),
+      /流式响应无效/,
+    )
+    if (noPreview) assert.deepEqual(previews, [])
+  }
+})

@@ -119,13 +119,14 @@ export function shouldTakeOver({
   phase,
   countdownMs = 0,
   navigation = false,
+  guide = false,
   moveTakeover = false,
   onPanel = false,
   changedFocus = false,
   duringInput = false,
   jitter = false,
 }) {
-  if (navigation) return false
+  if (navigation || guide) return false
   if (changedFocus) return true
   if (duringInput) return true
   if (onPanel) return false
@@ -151,6 +152,7 @@ export function createOverlayCaptureGuard({
   let annotations = false
   let preview = false
   let pointerVisible = false
+  let controlNumbersVisible = false
   let recentlyClearedUntil = -Infinity
   let depth = 0
   let hidden = false
@@ -166,19 +168,24 @@ export function createOverlayCaptureGuard({
   }
 
   function needsHide() {
-    return annotations || preview || pointerVisible || now() < recentlyClearedUntil
+    return annotations || preview || pointerVisible || controlNumbersVisible || now() < recentlyClearedUntil
   }
 
   function noteMark(action) {
     if (!action || typeof action !== 'object' || action.name === 'overlayVisibility') return
-    const wasVisible = annotations || preview || pointerVisible
+    const wasVisible = annotations || preview || pointerVisible || controlNumbersVisible
     if (action.name === 'clear') {
       annotations = false
       preview = false
       pointerVisible = false
+      controlNumbersVisible = false
     } else if (action.name === 'clearPreview') {
       preview = false
       pointerVisible = false
+    } else if (action.name === 'clearControlNumbers') {
+      controlNumbersVisible = false
+    } else if (action.name === 'controlNumbers') {
+      controlNumbersVisible = Array.isArray(action.items) && action.items.length > 0
     } else if (action.name === 'pointer') {
       pointerVisible = action.state !== 'clear'
     } else if (action.preview) {
@@ -186,7 +193,7 @@ export function createOverlayCaptureGuard({
     } else {
       annotations = true
     }
-    const nowVisible = annotations || preview || pointerVisible
+    const nowVisible = annotations || preview || pointerVisible || controlNumbersVisible
     if (wasVisible && !nowVisible) {
       recentlyClearedUntil = now() + clearGraceMs
     }
@@ -222,7 +229,6 @@ export function createOverlayCaptureGuard({
             settlePromise = null
             resolve()
           }, settleMs)
-          settleTimer.unref?.()
         })
       }
     }
@@ -245,13 +251,22 @@ export function createOverlayCaptureGuard({
     annotations = false
     preview = false
     pointerVisible = false
+    controlNumbersVisible = false
     recentlyClearedUntil = -Infinity
     depth = 0
     hidden = false
   }
 
   function status() {
-    return { annotations, preview, pointerVisible, depth, hidden, settling: Boolean(settlePromise) }
+    return {
+      annotations,
+      preview,
+      pointerVisible,
+      ...(controlNumbersVisible ? { controlNumbersVisible: true } : {}),
+      depth,
+      hidden,
+      settling: Boolean(settlePromise),
+    }
   }
 
   return { noteMark, hideForCapture, restoreAfterCapture, reset, status }

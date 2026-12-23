@@ -327,9 +327,10 @@ async function runCli() {
       writeFileSync(join(model, file), '')
       truncateSync(join(model, file), size)
     }
-    execFileSync(join(bundle, 'install-voice'), [join(home, 'unused.tar.bz2')], {
+    // A supplied archive requests a verified import, even when a pack is cached.
+    execFileSync(join(bundle, 'install-voice'), [], {
       cwd: home,
-      env: { HOME: home, PATH: process.env.PATH, LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH },
+      env: { HOME: home, PATH: process.env.PATH, LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH, SKYDIVE_VOICE_URL: 'disabled' },
     })
   }
 

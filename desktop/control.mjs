@@ -11,9 +11,9 @@ import {
   sameDisplayMetrics,
   sameRect,
 } from './virtual-pointer.mjs'
-import { openX11 } from './x11.mjs'
-import { openMac } from './macos.mjs'
-import { openWindows } from './windows.mjs'
+import { openX11, openX11Focus } from './x11.mjs'
+import { macScreenLocked, openMac, openMacFocus } from './macos.mjs'
+import { openWindows, openWindowsFocus } from './windows.mjs'
 import { assertScreenUnlocked } from './window-policy.mjs'
 
 function contains(rect, p) {
@@ -86,7 +86,7 @@ export function normalizeCapabilities(raw) {
   })
 }
 
-export function createDryRunDriver(platform, display) {
+export function createDryRunDriver(platform, display, focus = null) {
   let closed = false
   const refuse = () => {
     throw Error('预演模式下禁止真实系统输入')
@@ -110,7 +110,7 @@ export function createDryRunDriver(platform, display) {
       emergencyStop: true,
       takeoverDetection: false,
       pointerBorrowReturn: false,
-      focusTracking: false,
+      focusTracking: Boolean(focus),
       windowActivation: false,
       pointerInject: false,
       keyboardInject: false,
@@ -127,7 +127,8 @@ export function createDryRunDriver(platform, display) {
         buttons: 0,
       }
     },
-    foreground: () => null,
+    foreground: () => closed ? null : focus?.foreground() ?? null,
+    focusPid: (id) => closed ? null : focus?.focusPid?.(id) ?? null,
     windowBounds: () => null,
     focusName: () => '',
     activate: refuse,
@@ -137,6 +138,7 @@ export function createDryRunDriver(platform, display) {
     key: refuse,
     type: refuse,
     close() {
+      if (!closed) focus?.close?.()
       closed = true
     },
   }
@@ -182,6 +184,57 @@ export function applyControlCapabilitiesToSettings(settings, capabilities) {
   }
 }
 
+const GUIDE_ONLY_INPUT_ERROR = '仅标注模式不能控制鼠标和键盘'
+
+export function createGuideOnlyDriver(_platform, display, { os = process.platform, screenLocked, focus } = {}) {
+  let closed = false
+  const rejectInput = () => {
+    throw Error(GUIDE_ONLY_INPUT_ERROR)
+  }
+  const checkLocked =
+    typeof screenLocked === 'function'
+      ? screenLocked
+      : os === 'darwin' && process.platform === 'darwin'
+        ? macScreenLocked
+        : undefined
+  return {
+    display,
+    capabilities: Object.freeze({
+      backend: 'guide-only',
+      mode: 'guide-only',
+      captureSource: 'electron',
+      pointerSample: false,
+      pointerButtons: false,
+      keyState: false,
+      emergencyStop: false,
+      takeoverDetection: false,
+      pointerBorrowReturn: false,
+      focusTracking: Boolean(focus),
+      windowActivation: false,
+      pointerInject: false,
+      keyboardInject: false,
+      warnings: Object.freeze([]),
+    }),
+    screenLocked: checkLocked ? () => !closed && Boolean(checkLocked()) : undefined,
+    foreground: () => closed ? null : focus?.foreground() ?? null,
+    focusPid: (id) => closed ? null : focus?.focusPid?.(id) ?? null,
+    sample() {
+      if (closed) throw Error('桌面标注已关闭')
+      return { x: Number.NaN, y: Number.NaN, esc: false, typing: false, buttons: 0 }
+    },
+    activate: rejectInput,
+    move: rejectInput,
+    button: rejectInput,
+    wheel: rejectInput,
+    key: rejectInput,
+    type: async () => rejectInput(),
+    close() {
+      if (!closed) focus?.close?.()
+      closed = true
+    },
+  }
+}
+
 export class Control {
   constructor(platform, panel, callbacks, adapter, os = process.platform) {
     this.panel = panel
@@ -206,9 +259,18 @@ export class Control {
     this.lastBorrowMetrics = null
     this.reviewTargets = new WeakMap()
     this.abortController = new AbortController()
-    const open = adapter ?? (this.dryRun ? createDryRunDriver : { darwin: openMac, linux: openX11, win32: openWindows }[os])
+    const open = adapter ?? (this.dryRun
+      ? createDryRunDriver
+      : callbacks.guide
+        ? createGuideOnlyDriver
+        : { darwin: openMac, linux: openX11, win32: openWindows }[os])
     if (!open) throw Error('此系统暂不支持控制桌面')
-    this.driver = open(platform, this.display)
+    // Only opt-in AX needs a read-only focus source in these modes.
+    const needsFocus =
+      (open === createDryRunDriver && callbacks.localAx) ||
+      (open === createGuideOnlyDriver && (callbacks.localAx || callbacks.axTree))
+    const focus = needsFocus ? { darwin: openMacFocus, linux: openX11Focus, win32: openWindowsFocus }[os]?.() : null
+    this.driver = open(platform, this.display, open === createGuideOnlyDriver ? { os, focus } : focus ?? undefined)
     this.capabilities = normalizeCapabilities(
       this.dryRun && !this.driver.capabilities
         ? {
@@ -240,14 +302,17 @@ export class Control {
       this.close()
       callbacks.fault?.(message)
     })
-    this.timer = setInterval(() => {
-      try {
-        this.observe()
-      } catch (e) {
-        const message = this.driver.capabilities ? e?.message || '无法监测本机输入，已停止控制' : '无法监测本机输入，已停止控制'
-        callbacks.fault(message)
-      }
-    }, 16)
+    this.timer =
+      this.capabilities.backend === 'guide-only' && !this.capabilities.focusTracking
+        ? null
+        : setInterval(() => {
+            try {
+              this.observe()
+            } catch (e) {
+              const message = this.driver.capabilities ? e?.message || '无法监测本机输入，已停止控制' : '无法监测本机输入，已停止控制'
+              callbacks.fault(message)
+            }
+          }, 16)
   }
 
   isDisplayValid() {
@@ -261,6 +326,18 @@ export class Control {
     this.synthetic = [...(this.synthetic ?? []).slice(-6), { x: pos.x, y: pos.y, time: now }]
     this.jitter.reset(pos, now)
     this.driver.move(pos, dragging)
+  }
+
+  focusState() {
+    if (this.os === 'win32' && this.driver.focusState && this.panel.getNativeWindowHandle)
+      return this.driver.focusState(this.panel.getNativeWindowHandle())
+    const panel = this.panel.isFocused()
+    return { panel, external: panel || !this.capabilities.focusTracking ? null : this.driver.foreground() }
+  }
+
+  focusToken() {
+    const { panel, external } = this.focusState()
+    return panel ? this.target : external
   }
 
   observe() {
@@ -283,10 +360,16 @@ export class Control {
       Number.isFinite(prior?.x) &&
       Number.isFinite(prior?.y)
     const onPanel = hasPointer ? contains(this.panel.getBounds(), current) : false
-    if (this.capabilities.focusTracking && !this.panel.isFocused()) {
-      const id = this.driver.foreground()
+    const { panel, external: id } = this.focusState()
+    if (this.capabilities.focusTracking && !panel) {
       if (id) this.target = id
       this.events.focus?.(id)
+    }
+    if (
+      current?.wheel ||
+      (Number.isFinite(current?.wheelSeq) && current.wheelSeq !== prior?.wheelSeq)
+    ) {
+      this.events.scroll?.()
     }
     const now = performance.now()
     const moved = hasPointer ? pointDistance(current, prior) : 0
@@ -300,12 +383,13 @@ export class Control {
     // physical HID state, so physical left/right presses must never be masked.
     const heldMask = this.os === 'darwin' ? 0 : this.held ? (this.held.button === 'right' ? 6 : 1) : 0
     const down = this.capabilities.pointerButtons && Boolean(newButtons & ~heldMask)
-    const typing = this.capabilities.keyState && current.typing && !this.panel.isFocused()
+    const typing = this.capabilities.keyState && current.typing && !panel
     if (unexpected || (down && !onPanel) || typing) {
       this.userInputSeq++
       this.events.user({
         onPanel,
         changedFocus: (down && !onPanel) || typing,
+        keyboardOnly: Boolean(typing && !down && !unexpected),
         moved,
         drift: jitterInfo.drift,
         jitter: jitterInfo.jitter,
@@ -337,8 +421,8 @@ export class Control {
     if (!this.isDisplayValid()) throw Error('显示器已变化，请重新打开电脑控制')
     if (!this.capabilities.focusTracking || !this.capabilities.pointerSample || !this.driver.trialWindowAt)
       throw Error('当前会话无法核对目标窗口，请继续预演模式')
-    const focused = this.panel.isFocused()
-    let id = focused ? this.target : this.driver.foreground()
+    const { panel: focused, external } = this.focusState()
+    let id = focused ? this.target : external
     let bounds = this.targetWindowBounds(id)
     if (!bounds && focused) {
       const top = this.driver.topWindowInArea?.(this.area)
@@ -469,7 +553,7 @@ export class Control {
     if (!this.isDisplayValid()) throw Error('显示器已变化，请重新打开电脑控制')
     if (!this.capabilities.focusTracking || !this.driver.windowBounds) return null
     // The poller can be one frame behind. Only the panel borrows the last external focus.
-    const id = this.panel.isFocused() ? this.target : this.driver.foreground()
+    const id = this.focusToken()
     const bounds = this.targetWindowBounds(id)
     if (bounds && !rectsOverlap(bounds, this.area)) {
       // When sharing a second display, the first foreground app can be on the
@@ -498,21 +582,22 @@ export class Control {
     if (!this.capabilities.focusTracking || !this.capabilities.windowActivation) {
       throw Error('Wayland 会话无法确认目标窗口焦点归属，已禁用键盘输入与快捷键注入')
     }
-    if (!this.panel.isFocused()) return
+    if (!this.focusState().panel) return
     const target = this.target
     if (!target) throw Error('请先切换到需要操作的窗口')
     if (this.os === 'win32') {
-      // Activate while the panel still holds Win32 foreground rights; calling
-      // blur() first triggers the foreground lock and rejects SetForegroundWindow.
+      // Win32 activation is asynchronous. Let it finish without a second
+      // deactivation that can send the panel behind the target.
       this.driver.activate(target)
-      if (this.panel.isFocused()) this.panel.blur()
     } else {
       this.panel.blur()
       this.driver.activate(target)
     }
     for (let i = 0; i < 20; i++) {
       await delay(25, signal)
-      if (!this.panel.isFocused() && this.driver.foreground() === target) return
+      const { panel, external } = this.focusState()
+      if (!panel && external === target) return
+      if (this.os === 'win32' && external && external !== target) break
     }
     throw Error('无法确认目标窗口，已取消输入')
   }
@@ -571,7 +656,7 @@ export class Control {
     await delay(70, signal)
   }
 
-  async perform(a, cfg, parentSignal, assertFocus, beforePress, verifyAx) {
+  async perform(a, cfg, parentSignal, assertFocus, beforePress, verifyAx, reportInputProgress) {
     const signal = parentSignal ? AbortSignal.any([parentSignal, this.abortController.signal]) : this.abortController.signal
     signal.throwIfAborted()
     const isDryRun = Boolean(this.dryRun || cfg?.dryRun)
@@ -598,14 +683,14 @@ export class Control {
       const checkInput = () => {
         signal.throwIfAborted()
         this.assertDisplay(null, true)
-        if (this.panel.isFocused() || !this.driver.foreground()) throw Error('无法确认输入焦点')
+        if (!this.focusState().external) throw Error('无法确认输入焦点')
         assertFocus?.()
       }
       checkInput()
       if (a.name === 'key') {
         const res = this.driver.key(a.key)
         if (res && typeof res.then === 'function') await res
-      } else await this.driver.type(a.text, signal, checkInput)
+      } else await this.driver.type(a.text, signal, checkInput, reportInputProgress)
       return
     }
     if (!this.capabilities.pointerInject) {
@@ -652,11 +737,15 @@ export class Control {
         check(targetPoint)
         if (a.name === 'move') return
         assertFocus?.()
-        if (a.name === 'scroll') return this.driver.wheel(a.dy ?? 0, a.dx)
+        if (a.name === 'scroll') {
+          this.events.scroll?.()
+          return this.driver.wheel(a.dy ?? 0, a.dx)
+        }
         if (end) check(end)
         this.lastPoint = targetPoint
         this.held = { button, count }
         try {
+          reportInputProgress?.({ mouseDown: true })
           await this.driver.button(button, true, targetPoint, count)
           if (end) {
             check(end)
@@ -859,6 +948,7 @@ export class Control {
 
             this.held = { button, count }
             try {
+              reportInputProgress?.({ mouseDown: true })
               this.driver.button(button, true, this.sample, count)
               await delay(fastSingle ? 12 : 16, signal)
             } finally {
@@ -941,6 +1031,7 @@ export class Control {
         this.assertDisplay()
         guard(this.sample)
         assertFocus?.(this.sample)
+        this.events.scroll?.()
         return a.dx ? this.driver.wheel(a.dy ?? 0, a.dx) : this.driver.wheel(a.dy)
       }
       // drag

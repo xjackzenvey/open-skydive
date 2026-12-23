@@ -1,129 +1,70 @@
-import { accessSync, constants, lstatSync, readdirSync, realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+export { modelManifest } from './speech-packs.mjs'
 import { voiceDraft } from './voice-intent.mjs'
+import {
+  DEFAULT_SPEECH_PACK,
+  MULTILINGUAL_SPEECH_PACK,
+  SILERO_VAD_FILE,
+  SILERO_VAD_SPEC,
+  SPEECH_LANGUAGES,
+  SPEECH_LANGUAGE_META,
+  SPEECH_PACKS,
+  WHISPER_BASE_MODEL_NAME,
+  WHISPER_BASE_SHA256,
+  bundledVoiceDirs,
+  defaultModel,
+  defaultMultilingualModel,
+  detectVoiceFiles,
+  getSpeechPack,
+  languageRequiresMultilingual,
+  listSpeechPacks,
+  modelName,
+  modelSha256,
+  normalizeSpeechLanguage,
+  normalizeSpeechPackId,
+  packModelFiles,
+  parseSpeechPackId,
+  resolveSpeechSelection,
+  resolveVoice,
+  resolveVoiceDir,
+  resolveVoicePack,
+  voiceHome,
+  whisperModelFiles,
+  zipformerModelFiles,
+} from './speech-packs.mjs'
 
-export const modelName = 'sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05'
-export const modelSha256 = '8a6fca056e1a342546edd78be4d50274e2c01898e7b8ae8fc336f6410319c399'
-// Extracted from the pinned archive. Check sizes on lookup and hashes during
-// packaging so the desktop main thread never hashes a full model on startup.
-export const modelManifest = {
-  'tokens.txt': [58806, 'b818a60878b9aae978cbb8ad594acbd403d76d1af2e31ef4197c84e2dbdba27c'],
-  'encoder.int8.onnx': [155278641, '68633dced8b8891be5b9309496cd939bbeba9188f1c1774957196f11a491aa25'],
-  'decoder.onnx': [11309084, 'a1cbc9eac2d5e3fb6617a218c67ad6daaa7f4e0fd225f08b2c22ab0413c8c257'],
-  'joiner.int8.onnx': [2581422, 'aedb7fa697b2ab43f20499826fff7c997eea7d67db77be97769aeeeb726e63b3'],
-  'bpe.model': [119265, 'f87a38025a5fdd1e4e9591f6a44bb81295097ce0b80df6f4ab9f44e52c64ca5f'],
-}
-export const voiceHome = join(homedir(), '.cache', 'open-skydive')
-export const defaultModel = join(voiceHome, modelName)
-const defaultAppRoot = dirname(dirname(fileURLToPath(import.meta.url)))
-
-export function modelFiles(dir = defaultModel, { pinned = false, followDirectory = false } = {}) {
-  if (!dir || typeof dir !== 'string') return
-  try {
-    const info = lstatSync(dir, { throwIfNoEntry: false })
-    if (followDirectory && info?.isSymbolicLink()) dir = realpathSync(dir)
-    else if (!info?.isDirectory()) return
-    const names = pinned ? Object.keys(modelManifest) : readdirSync(dir)
-    const files = { tokens: join(dir, 'tokens.txt') }
-    for (const component of ['encoder', 'decoder', 'joiner']) {
-      const match = names.find((s) => s.startsWith(component) && s.endsWith('.onnx'))
-      if (!match) return
-      files[component] = join(dir, match)
-    }
-    const paths = Object.values(files)
-    if (names.includes('bpe.model')) paths.push(join(dir, 'bpe.model'))
-    for (const path of paths) {
-      const file = lstatSync(path, { throwIfNoEntry: false })
-      if (!file?.isFile() || !file.size || (pinned && file.size !== modelManifest[basename(path)][0])) return
-      accessSync(path, constants.R_OK)
-    }
-    return files
-  } catch (error) {
-    // An inaccessible or disappearing candidate must not prevent app boot.
-    if (!error.code) throw error
-  }
-}
-
-export function bundledVoiceDirs({ resourcesPath, appRoot } = {}) {
-  const candidates = []
-  const add = (dir) => {
-    if (dir && !candidates.includes(dir)) candidates.push(dir)
-  }
-  const resolvedResources =
-    resourcesPath === undefined
-      ? typeof process.resourcesPath === 'string' && process.resourcesPath
-        ? process.resourcesPath
-        : ''
-      : typeof resourcesPath === 'string'
-        ? resourcesPath.trim()
-        : ''
-  if (resolvedResources) add(join(resolvedResources, 'voice', modelName))
-
-  const resolvedAppRoot =
-    appRoot === undefined ? defaultAppRoot : typeof appRoot === 'string' ? appRoot.trim() : ''
-  if (resolvedAppRoot) {
-    // Support packaged CLI/worker invocations (e.g. ELECTRON_RUN_AS_NODE=1) where
-    // process.resourcesPath may be absent while appRoot is <resources>/app.
-    if (basename(resolvedAppRoot) === 'app' && /^resources$/i.test(basename(dirname(resolvedAppRoot)))) {
-      add(join(dirname(resolvedAppRoot), 'voice', modelName))
-    }
-    add(join(resolvedAppRoot, 'resources', 'voice', modelName))
-  }
-  return candidates
+export {
+  DEFAULT_SPEECH_PACK,
+  MULTILINGUAL_SPEECH_PACK,
+  SILERO_VAD_FILE,
+  SILERO_VAD_SPEC,
+  SPEECH_LANGUAGES,
+  SPEECH_LANGUAGE_META,
+  SPEECH_PACKS,
+  WHISPER_BASE_MODEL_NAME,
+  WHISPER_BASE_SHA256,
+  bundledVoiceDirs,
+  defaultModel,
+  defaultMultilingualModel,
+  detectVoiceFiles,
+  getSpeechPack,
+  languageRequiresMultilingual,
+  listSpeechPacks,
+  modelName,
+  modelSha256,
+  normalizeSpeechLanguage,
+  normalizeSpeechPackId,
+  packModelFiles,
+  parseSpeechPackId,
+  resolveSpeechSelection,
+  resolveVoice,
+  resolveVoiceDir,
+  resolveVoicePack,
+  voiceHome,
+  whisperModelFiles,
 }
 
-function resolveUserCacheDir({ env = process.env } = {}) {
-  const baseHome =
-    env === process.env
-      ? homedir()
-      : (typeof env?.HOME === 'string' && env.HOME.trim()) ||
-        (typeof env?.USERPROFILE === 'string' && env.USERPROFILE.trim()) ||
-        ''
-  return baseHome ? join(baseHome, '.cache', 'open-skydive', modelName) : ''
-}
-
-// Strict resolution priority:
-// 1. Explicit SKYDIVE_ASR_DIR override (never silently falls back when misconfigured)
-// 2. User cache (~/.cache/open-skydive/<modelName>) validated by modelFiles()
-// 3. Bundled voice resource directory (process.resourcesPath/voice/<modelName> or app resources/voice/<modelName>)
-export function resolveVoice(input = {}) {
-  const opts = typeof input === 'string' ? { voicePath: input } : input || {}
-  const env = opts.env ?? process.env
-  const rawExplicit =
-    typeof opts.voicePath === 'string'
-      ? opts.voicePath
-      : typeof env?.SKYDIVE_ASR_DIR === 'string'
-        ? env.SKYDIVE_ASR_DIR
-        : ''
-  const explicit = rawExplicit.trim()
-  if (explicit) {
-    // Workers receive just the selected directory. Keep the pinned filenames
-    // even if an older encoder is also present, while allowing custom models.
-    const files =
-      modelFiles(explicit, { pinned: true, followDirectory: true }) ??
-      modelFiles(explicit, { followDirectory: true })
-    return files ? { dir: dirname(files.tokens), source: 'env', files } : null
-  }
-
-  const cachedDir = resolveUserCacheDir({ env })
-  if (cachedDir) {
-    const cachedFiles = modelFiles(cachedDir, { pinned: true })
-    if (cachedFiles) return { dir: cachedDir, source: 'cache', files: cachedFiles }
-  }
-
-  for (const bundledDir of bundledVoiceDirs({ resourcesPath: opts.resourcesPath, appRoot: opts.appRoot })) {
-    const bundledFiles = modelFiles(bundledDir, { pinned: true })
-    if (bundledFiles) return { dir: bundledDir, source: 'bundled', files: bundledFiles }
-  }
-  return null
-}
-
-export function resolveVoiceDir(input = {}) {
-  return resolveVoice(input)?.dir
-}
+export const modelFiles = zipformerModelFiles
 
 export function endpointSilence(speed) {
   return speed === 'fast' ? 0.4 : 0.55
@@ -131,6 +72,8 @@ export function endpointSilence(speed) {
 
 const rate = 16000
 const padding = new Float32Array(rate * 1.2)
+const WHISPER_MIN_SEGMENT_SAMPLES = Math.floor(rate * 0.12)
+export const WHISPER_MAX_WINDOW_SAMPLES = rate * 30
 
 // The decoder can mark an endpoint on a repair word while the user is
 // already speaking the replacement. Preserve that context for at most
@@ -230,14 +173,163 @@ class ShortCommandHint {
   }
 }
 
+export function normalizeWhisperLanguage(language) {
+  const normalized = normalizeSpeechLanguage(language, 'auto')
+  return normalized === 'auto' ? '' : normalized
+}
+
+export function cleanWhisperTranscript(text) {
+  const cleaned = String(text ?? '')
+    .normalize('NFC')
+    .replace(/\uFFFD/g, '')
+    .replace(/<\|[^|]*\|>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return ''
+  // Ignore non-speech bracketed annotations or punctuation-only loops from Whisper on noise.
+  if (/^(?:\[[^\]]*\]|\([^)]*\)|[\p{P}\p{S}\s-]+)$/u.test(cleaned)) return ''
+  return cleaned
+}
+
+function buildWhisperConfig(files, language) {
+  return {
+    featConfig: { sampleRate: rate, featureDim: 80 },
+    modelConfig: {
+      whisper: {
+        encoder: files.encoder,
+        decoder: files.decoder,
+        language: normalizeWhisperLanguage(language),
+        task: 'transcribe',
+        tailPaddings: -1,
+      },
+      tokens: files.tokens,
+      numThreads: 2,
+      provider: 'cpu',
+      debug: 0,
+    },
+    decodingMethod: 'greedy_search',
+  }
+}
+
+export class WhisperSpeech {
+  constructor(dir, onText, speed = 'normal', options = {}) {
+    const resolvedDir = dir || resolveVoiceDir({ pack: MULTILINGUAL_SPEECH_PACK })
+    const files = options.files ?? (resolvedDir ? whisperModelFiles(resolvedDir, { vadPath: options.vadPath }) : undefined)
+    if (!files) throw Error('缺少多语言离线语音包，请在设置中下载或导入多语言语音包')
+    const sherpa = options.sherpa ?? createRequire(import.meta.url)('sherpa-onnx-node')
+    this.sherpa = sherpa
+    this.files = files
+    this.onText = onText
+    this.onUnrecognized = options.onUnrecognized
+    this.speed = speed
+    this.language = normalizeSpeechLanguage(options.language, 'auto')
+    this.vad = new sherpa.Vad(
+      {
+        sileroVad: {
+          model: files.vad,
+          threshold: 0.45,
+          minSilenceDuration: speed === 'fast' ? 0.45 : 0.6,
+          minSpeechDuration: 0.2,
+          maxSpeechDuration: 15,
+          windowSize: 512,
+        },
+        sampleRate: rate,
+        numThreads: 1,
+        provider: 'cpu',
+        debug: 0,
+      },
+      30,
+    )
+    this.recognizer = new sherpa.OfflineRecognizer(buildWhisperConfig(files, this.language))
+    this.engine = 'whisper'
+  }
+
+  setLookahead() {
+    // Offline segmented Whisper does not run streaming transducer lookahead.
+  }
+
+  setLanguage(language) {
+    const next = normalizeSpeechLanguage(language, 'auto')
+    if (next === this.language) return false
+    this.language = next
+    const cfg = buildWhisperConfig(this.files, next)
+    if (typeof this.recognizer.setConfig === 'function') {
+      this.recognizer.setConfig(cfg)
+    } else {
+      this.recognizer = new this.sherpa.OfflineRecognizer(cfg)
+    }
+    return true
+  }
+
+  reset() {
+    this.vad.clear?.()
+    this.vad.reset?.()
+  }
+
+  #decodeAvailable() {
+    while (!this.vad.isEmpty()) {
+      // Electron needs V8-owned samples, independent of the popped VAD segment.
+      const segment = this.vad.front(false)
+      this.vad.pop()
+      const samples = segment?.samples
+      // VAD found speech. An undecodable segment is not an empty press:
+      // it could have corrected or withdrawn an earlier command.
+      if (!samples?.length) {
+        this.onUnrecognized?.()
+        continue
+      }
+      // Cap/chunk sustained segments to Whisper's 30-second positional window.
+      for (let offset = 0; offset < samples.length; offset += WHISPER_MAX_WINDOW_SAMPLES) {
+        const end = Math.min(offset + WHISPER_MAX_WINDOW_SAMPLES, samples.length)
+        const chunk = offset === 0 && end === samples.length ? samples : samples.subarray(offset, end)
+        if (chunk.length < WHISPER_MIN_SEGMENT_SAMPLES) {
+          this.onUnrecognized?.()
+          continue
+        }
+        const stream = this.recognizer.createStream()
+        // Bengali and Hindi UTF-8 characters expand to 2-3 BPE tokens each; raise
+        // the per-second cap from Sherpa-ONNX's 6-token default to prevent clipping.
+        stream.setOption?.('max_tokens_per_second', '20')
+        stream.acceptWaveform({ sampleRate: rate, samples: chunk })
+        this.recognizer.decode(stream)
+        const result = this.recognizer.getResult(stream)
+        const text = cleanWhisperTranscript(result?.text)
+        if (text) this.onText(text, true)
+        else this.onUnrecognized?.()
+      }
+    }
+  }
+
+  push(samples) {
+    if (!samples?.length) return
+    this.vad.acceptWaveform(samples)
+    this.#decodeAvailable()
+  }
+
+  drain() {
+    this.vad.flush()
+    this.#decodeAvailable()
+    this.reset()
+  }
+}
+
 export class Speech {
-  constructor(dir, onText, speed = 'normal') {
-    const files = resolveVoice(dir || {})?.files
+  constructor(dir, onText, speed = 'normal', options = {}) {
+    const requestedPack = options?.pack ? normalizeSpeechPackId(options.pack) : null
+    const detected = !requestedPack && dir ? detectVoiceFiles(dir) : null
+    const useWhisper =
+      requestedPack === MULTILINGUAL_SPEECH_PACK || (!requestedPack && detected?.engine === 'whisper')
+    if (useWhisper) {
+      this.impl = new WhisperSpeech(dir, onText, speed, options)
+      this.engine = 'whisper'
+      return
+    }
+    const files = options.files ?? resolveVoicePack(DEFAULT_SPEECH_PACK, dir || {})?.files
     if (!files) throw Error('缺少本地语音包，请运行 npm run voice:install')
     const { tokens, ...transducer } = files
-    const { OnlineRecognizer } = createRequire(import.meta.url)('sherpa-onnx-node')
+    const { OnlineRecognizer } = options.sherpa ?? createRequire(import.meta.url)('sherpa-onnx-node')
     this.recognizer = new OnlineRecognizer({
-      featConfig: { sampleRate: 16000, featureDim: 80 },
+      featConfig: { sampleRate: rate, featureDim: 80 },
       modelConfig: { transducer, tokens, numThreads: 2, provider: 'cpu', debug: 0 },
       decodingMethod: 'greedy_search',
       enableEndpoint: true,
@@ -247,16 +339,24 @@ export class Speech {
     })
     this.onText = onText
     this.fast = speed === 'fast'
+    this.engine = 'zipformer'
     this.reset()
   }
 
   setLookahead(enabled) {
+    if (this.impl) return this.impl.setLookahead?.(enabled)
     this.lookahead = this.fast && enabled
     this.lead = this.lookahead === 'continuous' ? new SpeechLead() : null
     this.hint = this.lookahead ? new ShortCommandHint() : null
   }
 
+  setLanguage(language) {
+    if (this.impl) return this.impl.setLanguage?.(language) ?? false
+    return false
+  }
+
   reset() {
+    if (this.impl) return this.impl.reset()
     this.stream = this.recognizer.createStream()
     this.lead = this.lookahead === 'continuous' ? new SpeechLead() : null
     this.last = ''
@@ -265,6 +365,7 @@ export class Speech {
   }
 
   push(samples) {
+    if (this.impl) return this.impl.push(samples)
     if (!samples.length) return
     const { recognizer: decoder, stream } = this
     const onset = this.lead ? this.lead.take(samples) : samples
@@ -301,6 +402,7 @@ export class Speech {
   }
 
   drain() {
+    if (this.impl) return this.impl.drain()
     const { recognizer: decoder, stream } = this
     if (!stream) return
     stream.acceptWaveform({ sampleRate: rate, samples: padding })

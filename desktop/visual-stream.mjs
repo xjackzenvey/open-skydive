@@ -1,5 +1,5 @@
 // A single local slot. Only an explicit consumer can send a frame anywhere.
-// Age and post-input barriers use acquisition START, never JPEG completion.
+// Post-input barriers always use acquisition START; slowMaxAge allows a bounded slow compositor capture that just completed.
 const movingMs = 100
 const idleMs = 800
 const cancelled = () => new DOMException('Screen capture stopped', 'AbortError')
@@ -121,7 +121,11 @@ export class VisualStream {
         return
       }
       const hash = this.digest(frame)
-      run.interval = hash === run.sample?.hash ? Math.min(idleMs, run.interval * 2) : movingMs
+      const minInterval = Math.min(idleMs, Math.max(movingMs, completedAt - startedAt))
+      run.interval =
+        hash === run.sample?.hash
+          ? Math.min(idleMs, Math.max(minInterval, run.interval * 2))
+          : minInterval
       run.sample = Object.freeze({ frame, hash, focus, startedAt, completedAt, generation: run.generation })
     } catch (error) {
       run.sample = null
@@ -130,14 +134,24 @@ export class VisualStream {
     }
   }
 
-  peek({ after = -Infinity, maxAge = 120 } = {}) {
+  peek({ after = -Infinity, maxAge = 120, slowMaxAge = 0 } = {}) {
     if (!this.active) return null
     const sample = this.#run.sample
     if (!sample) return null
     try {
       if (sample.focus === this.focus()) {
-        const age = this.now() - sample.startedAt
-        return age >= 0 && age <= maxAge && sample.startedAt >= after ? sample : null
+        const now = this.now()
+        const age = now - sample.startedAt
+        const fresh = age >= 0 && age <= maxAge
+        const freshSlow =
+          !fresh &&
+          slowMaxAge > maxAge &&
+          age >= 0 &&
+          age <= slowMaxAge &&
+          sample.completedAt - sample.startedAt > maxAge &&
+          now - sample.completedAt >= 0 &&
+          now - sample.completedAt <= maxAge
+        return (fresh || freshSlow) && sample.startedAt >= after ? sample : null
       }
     } catch {
       // Never resurrect this slot if the old focus returns.

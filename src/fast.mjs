@@ -1,5 +1,5 @@
 import { action } from './actions.mjs'
-import { shortcut, withdrawn } from './local.mjs'
+import { parseControlNumberCommand, shortcut, withdrawn } from './local.mjs'
 
 // Exact shortcuts only. The broad offline grammar must not swallow
 // conditions or negate a user's model request ("scroll down if ...").
@@ -69,6 +69,11 @@ export function quickPlan(text, cfg, previous, now = performance.now()) {
   }
   const quick = shortcut(s)
   if (quick) return one(quick)
+  const numbered = parseControlNumberCommand(s)
+  if (numbered && (numbered.name === 'controlNumbers' || numbered.explicit || cfg.mode === 'local' || cfg.localAx)) {
+    const { explicit: _e, ...cmd } = numbered
+    return [cmd, done]
+  }
   const dest = point.exec(s)
   if (dest) {
     const name = /^(click|点击)$/i.test(dest[1]) ? 'click' : /^(move|移动)$/i.test(dest[1]) ? 'move' : 'mark'

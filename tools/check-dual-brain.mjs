@@ -523,6 +523,17 @@ try {
   await waitCall('planner', 'partial', 'cancelled')
   await waitCall('valen', 'partial', 'cancelled')
   assert.equal(await $('title').inputValue(), 'Above it all')
+  const pausedCalls = calls.length
+  await submit('进度如何？')
+  await page.waitForFunction(() => document.querySelector('#status').textContent.includes('已执行'))
+  await submit('Why did you pause?')
+  await page.waitForFunction(() => document.querySelector('#status').textContent.includes('Planning was interrupted'))
+  assert(await $('pausedLabel').isVisible())
+  assert(await $('revise').isVisible())
+  assert(await $('resume').isVisible())
+  assert(await $('stop').isVisible())
+  assert.equal(await $('title').inputValue(), 'Above it all')
+  assert.equal(calls.length, pausedCalls)
   await capture('05-takeover')
   console.log(
     'Takeover: a physical-input event in the canvas cancelled both requests, leaving the second change unapplied.',

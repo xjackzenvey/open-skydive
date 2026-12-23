@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  applyPanelBounds,
+  applyStudioBounds,
   assertScreenUnlocked,
   sameWindowUrl,
   shortcutCandidates,
@@ -67,4 +69,76 @@ test('screen lock checks honor either source and fail closed on probe errors', (
   // A platform without a lock sensor can still report an unsupported idle state.
   monitor.state = 'unknown'
   assert.doesNotThrow(() => assertScreenUnlocked(monitor))
+})
+
+test('applyPanelBounds locks exact dimensions via min/max on macOS without calling setResizable(false)', () => {
+  const calls = []
+  const win = {
+    setMinimumSize: (w, h) => calls.push(['min', w, h]),
+    setMaximumSize: (w, h) => calls.push(['max', w, h]),
+    setResizable: (v) => calls.push(['resizable', v]),
+    setBounds: (b) => calls.push(['bounds', b]),
+  }
+  const initialBounds = { x: 609, y: 44, width: 510, height: 144 }
+  applyPanelBounds(win, initialBounds, { platform: 'darwin', initial: true })
+  assert.deepEqual(calls, [
+    ['min', 1, 1],
+    ['max', 0, 0],
+    ['bounds', initialBounds],
+    ['min', 510, 144],
+    ['max', 510, 144],
+  ])
+
+  calls.length = 0
+  const resizedBounds = { x: 609, y: 44, width: 510, height: 246 }
+  applyPanelBounds(win, resizedBounds, { platform: 'darwin' })
+  assert.deepEqual(calls, [
+    ['min', 1, 1],
+    ['max', 0, 0],
+    ['bounds', resizedBounds],
+    ['min', 510, 246],
+    ['max', 510, 246],
+  ])
+
+  calls.length = 0
+  const studioBounds = { x: 300, y: 100, width: 1120, height: 820 }
+  applyStudioBounds(win, studioBounds, { width: 680, height: 620 }, 'darwin')
+  assert.deepEqual(calls, [
+    ['max', 0, 0],
+    ['min', 680, 620],
+    ['bounds', studioBounds],
+  ])
+})
+
+test('applyPanelBounds and applyStudioBounds preserve setResizable behavior on Windows and Linux', () => {
+  for (const platform of ['win32', 'linux']) {
+    const calls = []
+    const win = {
+      setMinimumSize: (w, h) => calls.push(['min', w, h]),
+      setMaximumSize: (w, h) => calls.push(['max', w, h]),
+      setResizable: (v) => calls.push(['resizable', v]),
+      setBounds: (b) => calls.push(['bounds', b]),
+    }
+    const initialBounds = { x: 700, y: 14, width: 510, height: 144 }
+    applyPanelBounds(win, initialBounds, { platform, initial: true })
+    assert.deepEqual(calls, [
+      ['min', 300, 60],
+      ['resizable', false],
+      ['bounds', initialBounds],
+    ])
+
+    calls.length = 0
+    const nextBounds = { x: 700, y: 14, width: 510, height: 246 }
+    applyPanelBounds(win, nextBounds, { platform })
+    assert.deepEqual(calls, [['bounds', nextBounds]])
+
+    calls.length = 0
+    const studioBounds = { x: 200, y: 80, width: 1120, height: 820 }
+    applyStudioBounds(win, studioBounds, { width: 680, height: 620 }, platform)
+    assert.deepEqual(calls, [
+      ['resizable', true],
+      ['min', 680, 620],
+      ['bounds', studioBounds],
+    ])
+  }
 })

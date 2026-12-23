@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
+import { classifyMacSystemWindow, macWindowLevels } from './window-policy.mjs'
+
+export { CG_DOCK_WINDOW_LEVEL, CG_CURSOR_WINDOW_LEVEL, classifyMacSystemWindow } from './window-policy.mjs'
 
 const UTF8 = 0x08000100
 const CF_SINT64 = 4
@@ -170,7 +173,7 @@ function collectOccluders(onScreen, matched, excludePid) {
   const occluders = []
   for (let i = 0; i < targetIndex; i++) {
     const w = onScreen[i]
-    if (w.pid === excludePid || w.alpha <= 0.05 || w.layer < matched.layer || w.dockBackdrop) continue
+    if (w.pid === excludePid || w.alpha <= 0.05 || w.layer < matched.layer || w.dockBackdrop || w.cursorWindow) continue
     if (w.rect.width >= 2 && w.rect.height >= 2) occluders.push(w.rect)
   }
   return occluders
@@ -232,6 +235,37 @@ export function macAxApi() {
   const dictGet = cf.func('void *CFDictionaryGetValue(void *, void *)')
   const copyWins = cg.func('void *CGWindowListCopyWindowInfo(uint32_t, uint32_t)')
   const rectFromDict = cg.func('bool CGRectMakeWithDictionaryRepresentation(void *, _Out_ void *)')
+  const { dockLevel, cursorLevel } = macWindowLevels(cg)
+  let bundleIdForPid = () => ''
+  try {
+    koffi.load('/System/Library/Frameworks/AppKit.framework/AppKit')
+    const objc = koffi.load('/usr/lib/libobjc.A.dylib')
+    const poolPush = objc.func('void *objc_autoreleasePoolPush()')
+    const poolPop = objc.func('void objc_autoreleasePoolPop(void *)')
+    const cls = objc.func('void *objc_getClass(const char *)')
+    const sel = objc.func('void *sel_registerName(const char *)')
+    const lookup = objc.func('objc_msgSend', 'void *', ['void *', 'void *', 'int'])
+    const objMsg = objc.func('objc_msgSend', 'void *', ['void *', 'void *'])
+    const utf8Msg = objc.func('objc_msgSend', 'str', ['void *', 'void *'])
+    const runningApp = cls('NSRunningApplication')
+    const lookupSel = sel('runningApplicationWithProcessIdentifier:')
+    const bundleSel = sel('bundleIdentifier')
+    const utf8Sel = sel('UTF8String')
+    if (runningApp) {
+      bundleIdForPid = (pid) => {
+        const pool = poolPush()
+        try {
+          const target = lookup(runningApp, lookupSel, pid)
+          const bundle = target && objMsg(target, bundleSel)
+          return bundle ? utf8Msg(bundle, utf8Sel) || '' : ''
+        } finally {
+          poolPop(pool)
+        }
+      }
+    }
+  } catch {
+    bundleIdForPid = () => ''
+  }
 
   const TYPES = {
     str: cf.func('unsigned long CFStringGetTypeID()')(),
@@ -350,6 +384,12 @@ export function macAxApi() {
           'kCGWindowOwnerName',
         ].map(key)
         const windows = []
+        const bundleCache = new Map()
+        const bundleOf = (pid) => {
+          if (!Number.isInteger(pid) || pid <= 0) return ''
+          if (!bundleCache.has(pid)) bundleCache.set(pid, bundleIdForPid(pid))
+          return bundleCache.get(pid)
+        }
         for (let i = 0; i < n; i++) {
           const dict = arrAt(list, i)
           if (!dict) continue
@@ -363,10 +403,23 @@ export function macAxApi() {
           const layer = layerRef ? readNumberRef(layerRef) : 0
           const alpha = alphaRef ? readNumberRef(alphaRef) : 1
           const rect = readRectFromDict(dictGet(dict, kBounds))
-          // macOS Dock keeps a full-screen transparent compositor window at layer 20.
-          const dockBackdrop = layer === 20 && Boolean(ownerRef && readStringRef(ownerRef) === 'Dock')
           if (Number.isInteger(id) && Number.isInteger(pid) && validRect(rect)) {
-            windows.push({ id, pid, layer: layer ?? 0, alpha: alpha ?? 1, rect, ...(dockBackdrop ? { dockBackdrop } : {}) })
+            const resolvedLayer = layer ?? 0
+            let flags = null
+            if (resolvedLayer === dockLevel || resolvedLayer === cursorLevel) {
+              const owner = ownerRef ? readStringRef(ownerRef) : ''
+              const bundleId = bundleOf(pid)
+              flags = classifyMacSystemWindow({ layer: resolvedLayer, owner, bundleId, dockLevel, cursorLevel })
+            }
+            windows.push({
+              id,
+              pid,
+              layer: resolvedLayer,
+              alpha: alpha ?? 1,
+              rect,
+              ...(flags?.dockBackdrop ? { dockBackdrop: true } : {}),
+              ...(flags?.cursorWindow ? { cursorWindow: true } : {}),
+            })
           }
         }
         return windows

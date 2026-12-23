@@ -162,7 +162,7 @@ export function isSensitiveLabel(text) {
 }
 
 const SECRET_TEXT_RE =
-  /\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b|(?:\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{3,4}\b)/
+  /\b(?:sk-[A-Za-z0-9_-]{12,}|sk-ant-[A-Za-z0-9_-]{8,}|sk-or-v1-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}|nvapi-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b|\bBearer\s+[A-Za-z0-9._~+/-]{12,}|\b(?:session[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|passcode|cookie|authorization)\s*[:=]\s*[^\s,;'"`]{4,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|data:image\/[a-z0-9.+-]+;base64,|(?:\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{3,4}\b)/i
 
 export function looksLikeSecretText(text) {
   return typeof text === 'string' && SECRET_TEXT_RE.test(text)
@@ -282,6 +282,7 @@ function collectTargetTexts(a, ctx) {
   push(ctx.observedLabel)
   push(ctx.ocrTarget)
   push(ctx.controlLabel)
+  push(ctx.riskTargetHint)
   push(ctx.axFocusedControl?.name)
   push(ctx.axFocusedControl?.context)
   if (a?.name === 'type' || a?.name === 'key') {
@@ -300,8 +301,12 @@ export function isSendAction(a, ctx) {
 
 export function assessSafetyFloor(a, ctx = {}) {
   if (!a || typeof a !== 'object') return { blocked: true, reason: 'risk-unknown', message: FLOOR_MESSAGES['risk-unknown'] }
+  const isFlow = Boolean(ctx.flow || ctx.workflow)
+  const isVoice = Boolean(ctx.voice)
   const submit = a.name === 'key' && isSubmitKey(a.key)
-  const turboSend = ctx.allowTurboSend && (a.name === 'click' || submit)
+  const turboSend =
+    Boolean(ctx.allowTurboSend && !isFlow && !isVoice && !ctx.live && !ctx.local && !ctx.external) &&
+    (a.name === 'click' || submit)
   if (a.messageReview) {
     const { recipient, text } = a.messageReview
     if (sensitiveText(text) || sensitiveText(recipient)) {
@@ -314,6 +319,13 @@ export function assessSafetyFloor(a, ctx = {}) {
   }
   if (a.review) return { blocked: true, reason: 'explicit-review', message: a.review }
   if (ctx.protectedHit) return { blocked: true, reason: 'protected-rect', message: FLOOR_MESSAGES['protected-rect'] }
+  if (ctx.nearProtected) {
+    return {
+      blocked: true,
+      reason: 'sensitive-field',
+      message: '目标紧邻密码或敏感控件，需要你明确确认。',
+    }
+  }
   if (a.name === 'type' && hasMultilineText(a.text)) {
     return { blocked: true, reason: 'multiline-type', message: FLOOR_MESSAGES['multiline-type'] }
   }
@@ -344,6 +356,14 @@ export function assessSafetyFloor(a, ctx = {}) {
   if (targetTexts.some(isSensitiveLabel) || (a.name === 'type' && looksLikeSecretText(a.text))) {
     return { blocked: true, reason: 'sensitive-field', message: FLOOR_MESSAGES['sensitive-field'] }
   }
+  if (a.name === 'type' && isFlow && needsDraftReview(a.text)) {
+    const isSensitive = sensitiveText(a.text)
+    return {
+      blocked: true,
+      reason: isSensitive ? 'sensitive-field' : 'message-review',
+      message: isSensitive ? FLOOR_MESSAGES['sensitive-field'] : FLOOR_MESSAGES['message-review'],
+    }
+  }
   // High-risk keyword check on target controls & action intent clues.
   // For `type` into a known draft/search field, check the target control labels (not draft prose text).
   const riskTexts =
@@ -361,6 +381,9 @@ export function assessSafetyFloor(a, ctx = {}) {
   })
   if (riskyTarget) {
     return { blocked: true, reason: 'high-risk-action', message: FLOOR_MESSAGES['high-risk-action'] }
+  }
+  if (isFlow && isSendAction(a, ctx)) {
+    return { blocked: true, reason: 'message-review', message: FLOOR_MESSAGES['message-review'] }
   }
   if (ctx.risk === 'needs_review') {
     return { blocked: true, reason: 'risk-needs-review', message: FLOOR_MESSAGES['risk-needs-review'] }
@@ -408,6 +431,30 @@ export function isVerifiedSearchContext(ctx = {}) {
   return ctx.focus != null && isSearchControl(ctx.axFocusedControl)
 }
 
+export function canUseTurboSend(config, ctx = {}, { ignoreRisk = false } = {}) {
+  const explicitPolicy = isValidAskPolicy(config?.askPolicy) ? config.askPolicy : null
+  const isFlow = Boolean(ctx.flow || ctx.workflow)
+  const dualOk = config?.brain !== 'dual' || (Boolean(config?.fastDecision) && (ignoreRisk || ctx.risk === 'low'))
+  const singleOk = config?.brain !== 'single' || !ctx.crossCheck
+  return Boolean(
+    explicitPolicy === 'turbo' &&
+      config?.turboAutoSend !== false &&
+      config?.mode === 'vision' &&
+      (config?.brain === 'single' || config?.brain === 'dual') &&
+      !config?.guide &&
+      !config?.dryRun &&
+      dualOk &&
+      singleOk &&
+      ctx.focus != null &&
+      (ignoreRisk || ctx.risk !== 'unknown') &&
+      !ctx.local &&
+      !ctx.external &&
+      !ctx.voice &&
+      !ctx.live &&
+      !isFlow,
+  )
+}
+
 export function evaluateApproval(a, config, ctx = {}) {
   const visible = ['mark', 'arrow', 'draw', 'clear', 'wait', 'movePanel', 'done'].includes(a.name)
   const explicitPolicy = isValidAskPolicy(config.askPolicy) ? config.askPolicy : null
@@ -432,25 +479,14 @@ export function evaluateApproval(a, config, ctx = {}) {
     }
   }
 
-  const allowTurboSend =
-    explicitPolicy === 'turbo' &&
-    config.turboAutoSend !== false &&
-    config.mode === 'vision' &&
-    config.brain === 'single' &&
-    !config.guide &&
-    !config.fastDecision &&
-    ctx.focus != null &&
-    ctx.risk !== 'unknown' &&
-    !ctx.crossCheck &&
-    !ctx.local &&
-    !ctx.external &&
-    !ctx.voice &&
-    !ctx.flow
+  const isFlow = Boolean(ctx.flow || ctx.workflow)
+  const allowTurboSend = canUseTurboSend(config, { ...ctx, flow: isFlow })
 
   // Stage ②: Unwaivable safety floor across all three policies.
-  // Session-only single-brain Turbo permits ordinary message sends while still
-  // enforcing password/secret, terminal, protected, destructive, payment, publish and auth gates.
-  const floor = assessSafetyFloor(a, { ...ctx, allowTurboSend })
+  // Session-only Turbo permits ordinary message sends while still enforcing
+  // password/secret, terminal, protected, destructive, payment, publish and auth gates.
+  // Workflow replays (flow: true) and voice-triggered flows NEVER receive Turbo auto-send.
+  const floor = assessSafetyFloor(a, { ...ctx, flow: isFlow, allowTurboSend })
   if (floor.blocked) {
     return {
       policy,
@@ -597,14 +633,28 @@ export function evaluateApproval(a, config, ctx = {}) {
     }
   }
 
-  // Turbo policy (session-only, single-brain desktop vision):
+  // Turbo policy (session-only, Single or Dual desktop vision):
   // Runs ordinary interactions, message sends, and Enter/Shift+Enter automatically.
+  // In Dual mode, clicks still require independent reviewer cross-check, and when
+  // fastDecision is enabled every action still requires a verified low-risk verdict.
   // Hard safety floor still blocks flagged reviews, protectedRects, sensitive/secret
   // fields, terminals, destructive/payment/publish/auth actions, multiline type, and dangerous shortcuts.
   if (policy === 'turbo') {
-    const canTurboBrain = config.brain === 'single' && !ctx.crossCheck
     let ok = false
-    if (canTurboBrain) {
+    if (config.brain === 'dual') {
+      // Never downgrade to single-brain Turbo when fastDecision is absent or risk is not verified low.
+      if (config.fastDecision && ctx.risk === 'low') {
+        if (a.name === 'click' || a.name === 'doubleClick' || a.name === 'rightClick') {
+          ok = Boolean(ctx.crossCheck && !ctx.ocrTarget && !ctx.axClick)
+        } else if (a.name === 'type') {
+          ok = ctx.focus != null
+        } else if (a.name === 'key') {
+          ok = safeKey || allowTurboSend
+        } else if (a.name === 'drag') {
+          ok = ctx.focus != null
+        }
+      }
+    } else if (config.brain === 'single' && !ctx.crossCheck) {
       if (a.name === 'click' || a.name === 'doubleClick' || a.name === 'rightClick') {
         ok = !ctx.ocrTarget && (!ctx.axClick || hasLocalClickEvidence(a, ctx))
       } else if (a.name === 'type') {
@@ -642,7 +692,8 @@ export function evaluateApproval(a, config, ctx = {}) {
     a.name === 'click' &&
     !ctx.ocrTarget &&
     !ctx.voice &&
-    !ctx.flow
+    !ctx.live &&
+    !isFlow
   const autoClick =
     ordinaryClick &&
     ((config.fastDecision && ctx.crossCheck && ctx.lowRiskClick) ||

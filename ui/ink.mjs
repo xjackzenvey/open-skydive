@@ -96,5 +96,5 @@ export function ink(layer, a, lifetime = 12000) {
         Math.min(label.offsetTop - label.offsetHeight - 6, layer.clientHeight - label.offsetHeight - 4),
       ) + 'px'
   }
-  if (!a.preview) setTimeout(() => box.remove(), lifetime)
+  if (!a.preview && !a.persistent) setTimeout(() => box.remove(), lifetime)
 }

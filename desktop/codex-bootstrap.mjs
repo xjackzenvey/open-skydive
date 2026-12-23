@@ -224,7 +224,7 @@ export function resolveTarCommand({ platform = process.platform, env = process.e
 }
 
 export function cliEnvironment(env, binary = '', platform = process.platform) {
-  const allowed = /^(HOME|USER|USERPROFILE|CODEX_HOME|PATH|PATHEXT|TMPDIR|TEMP|TMP|LANG|LC_ALL|SYSTEMROOT|WINDIR|APPDATA|LOCALAPPDATA|PROGRAMFILES|PROGRAMDATA|HOMEDRIVE|HOMEPATH|COMSPEC)$/i
+  const allowed = /^(HOME|USER|USERPROFILE|CODEX_HOME|VOLTA_HOME|PATH|PATHEXT|TMPDIR|TEMP|TMP|LANG|LC_ALL|SYSTEMROOT|WINDIR|APPDATA|LOCALAPPDATA|PROGRAMFILES|PROGRAMDATA|HOMEDRIVE|HOMEPATH|COMSPEC)$/i
   const child = Object.fromEntries(Object.entries(env || {}).filter(([name]) => allowed.test(name)))
   // npm's codex launcher uses /usr/bin/env node even when invoked by absolute path.
   if (platform === 'darwin' && binary.startsWith('/')) {

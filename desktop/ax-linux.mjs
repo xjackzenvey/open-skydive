@@ -21,6 +21,7 @@ const DEFAULT_MAX_NAME_CHARS = 80
 const MAX_CONTEXT_CHARS = 40
 const MAX_CHILDREN_PER_NODE = 600
 const MAX_HIT_HOPS = 6
+const MAX_HIT_DESCENT_VISITED = 300
 
 // AT-SPI state numbers from atspi-constants.h (AtspiStateType).
 export const LINUX_STATE = Object.freeze({
@@ -383,6 +384,104 @@ function findApplication(api, pid, budget) {
   } finally {
     api.release(desktop)
   }
+}
+
+// Chromium/Electron report a generic container from getAccessibleAtPoint even
+// when an interactive descendant is under the point. Descend a bounded number
+// of visible children containing the point, failing closed on ambiguity,
+// sensitive roles, exhaustion or timeout. Returns an owned ref or null.
+function findDescendantAtPoint(
+  api,
+  root,
+  point,
+  area,
+  maskRects,
+  budget,
+  maxDepth,
+  limit = MAX_HIT_DESCENT_VISITED,
+) {
+  let visited = 0
+  let reason
+
+  function visit(parent, depth) {
+    if (budget.expired()) {
+      reason = 'timeout'
+      return null
+    }
+    budget.apply()
+    const count = api.getChildCount(parent)
+    if (count === 0) return null
+    if (!Number.isInteger(count) || count < 0 || depth >= maxDepth) {
+      reason = 'unverifiable_hit'
+      return null
+    }
+    const cap = Math.min(count, MAX_CHILDREN_PER_NODE)
+    let match = null
+    for (let i = 0; i < cap; i++) {
+      if (budget.expired()) {
+        reason = 'timeout'
+        break
+      }
+      if (++visited > limit) {
+        reason = 'unverifiable_hit'
+        break
+      }
+      const child = api.getChildAt(parent, i)
+      if (!child) {
+        reason = 'unverifiable_hit'
+        break
+      }
+      const rect = api.getExtents(child)
+      if (validRect(rect) && !pointInRect(point, rect)) {
+        api.release(child)
+        continue
+      }
+      const roleId = api.getRole(child)
+      if (isSensitiveRole(roleId)) {
+        reason = 'sensitive_target'
+        api.release(child)
+        break
+      }
+      const states = api.getStates(child)
+      if (states && (!states.showing || !states.visible)) {
+        api.release(child)
+        continue
+      }
+      // A failed read cannot rule out a second control at the same point.
+      if (
+        !states || !validRect(rect) || !isVisibleRect(rect, area, maskRects) ||
+        !Number.isInteger(roleId) || roleId <= LINUX_ROLE.INVALID ||
+        TOP_LEVEL_ROLES.has(roleId) || roleId === LINUX_ROLE.APPLICATION
+      ) {
+        reason = 'unverifiable_hit'
+        api.release(child)
+        break
+      }
+      const deeper = visit(child, depth + 1)
+      // Labels and Chromium's empty hit panel are not separate controls.
+      if (reason || deeper || PASSTHROUGH_ROLES.has(roleId)) {
+        api.release(child)
+        if (reason) break
+        if (!deeper) continue
+      }
+      // Tree depth says nothing about which sibling is on top at this point.
+      const candidate = deeper ?? child
+      if (match) {
+        api.release(candidate)
+        reason = 'unverifiable_hit'
+        break
+      }
+      match = candidate
+    }
+    if (reason && match) {
+      api.release(match)
+      return null
+    }
+    return match
+  }
+
+  const ref = visit(root, 0)
+  return reason ? { ok: false, reason } : { ok: true, ref }
 }
 
 function appHasActiveWindow(api, app, budget) {
@@ -1138,6 +1237,7 @@ export function createLinuxAxReader(
         return finish({ ok: false, reason: 'unverifiable_hit' })
       if (!current) return finish({ ok: false, reason: 'no_hit' })
       let depth = 1
+      let pointDescended = false
       while (current && stats.hops < MAX_HIT_HOPS) {
         if (budget.expired()) return finish({ ok: false, reason: 'timeout' })
         const roleId = api.getRole(current)
@@ -1287,6 +1387,24 @@ export function createLinuxAxReader(
           !pointInRect(point, subRect)
         ) {
           return finish({ ok: false, reason: 'unverifiable_hit' })
+        }
+        if (!pointDescended) {
+          const down = findDescendantAtPoint(
+            api,
+            current,
+            point,
+            checkArea,
+            maskRects,
+            budget,
+            maxHops,
+          )
+          if (!down.ok) return finish({ ok: false, reason: down.reason })
+          if (down.ref) {
+            pointDescended = true
+            api.release(current)
+            current = down.ref
+            continue
+          }
         }
         const parent = api.getParent(current)
         api.release(current)
@@ -1451,12 +1569,11 @@ export function linuxAxApi(koffiRef = null) {
       }
     },
     getChildCount(ref) {
-      if (!ensureInit() || closed) return 0
+      if (!ensureInit() || closed) return -1
       try {
-        const n = fns.getChildCount(ref, null)
-        return Number.isInteger(n) && n > 0 ? n : 0
+        return Number(fns.getChildCount(ref, null))
       } catch {
-        return 0
+        return -1
       }
     },
     getChildAt(ref, index) {

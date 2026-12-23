@@ -23,6 +23,8 @@ const paths = {
   play: '<path d="M7 4v16l13-8Z" fill="currentColor"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
   drag: '<path stroke-width="3" d="M8 6h.1M16 6h.1M8 12h.1M16 12h.1M8 18h.1M16 18h.1"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+  save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8M7 3v5h8"/>',
 }
 export function icons() {
   for (const el of document.querySelectorAll('[data-icon]')) {

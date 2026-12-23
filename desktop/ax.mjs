@@ -5,6 +5,7 @@ import { compareEvidence } from './capture.mjs'
 import { AX_VISION_SLOTS, SUPPORTED_AX_PLATFORMS, supportsAxTree } from './native-route.mjs'
 
 const DEFAULT_BUDGET_MS = 150
+const WINDOWS_SNAPSHOT_BUDGET_MS = 500
 const COLD_START_GRACE_MS = 350
 const CLOSE_GRACE_MS = 300
 const LOCAL_COMMANDS_FALLBACK = '当前可使用本地命令：滚动、按键、输入文字、等待或标注。'
@@ -308,6 +309,9 @@ export function createLocalAxAccess({
     const displays = getDisplays?.() ?? null
     const res = await collector.snapshot(
       {
+        // Local numbering needs all visited candidates for sorting and name disambiguation.
+        // Keep the reader's traversal and time limits, and the default caps for model requests.
+        ...(options.controlNumbers ? { maxPromptChars: Infinity, maxNodes: Infinity } : {}),
         ...target,
         area: startArea,
         panels: startPanels,
@@ -659,7 +663,7 @@ export function createAxCollector({
   WorkerType = Worker,
   workerUrl = new URL('./ax-worker.mjs', import.meta.url),
   workerData = { platform },
-  defaultBudgetMs = DEFAULT_BUDGET_MS,
+  defaultBudgetMs,
   coldStartGraceMs = COLD_START_GRACE_MS,
   now = () => performance.now(),
 } = {}) {
@@ -743,9 +747,15 @@ export function createAxCollector({
       })
     }
 
+    const defaultForRequest =
+      defaultBudgetMs != null
+        ? defaultBudgetMs
+        : type === 'snapshot' && platform === 'win32'
+          ? WINDOWS_SNAPSHOT_BUDGET_MS
+          : DEFAULT_BUDGET_MS
     const budgetMs = Math.max(
       15,
-      request.budgetMs != null ? request.budgetMs : defaultBudgetMs + (warmed ? 0 : coldStartGraceMs),
+      request.budgetMs != null ? request.budgetMs : defaultForRequest + (warmed ? 0 : coldStartGraceMs),
     )
     const startedAt = now()
     const sentAt = Date.now()

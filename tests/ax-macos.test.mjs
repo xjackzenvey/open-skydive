@@ -1,7 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { createMacAxReader, isSensitiveRole, sanitizeText } from '../desktop/ax-macos.mjs'
+import {
+  CG_CURSOR_WINDOW_LEVEL,
+  CG_DOCK_WINDOW_LEVEL,
+  classifyMacSystemWindow,
+  createMacAxReader,
+  isSensitiveRole,
+  sanitizeText,
+} from '../desktop/ax-macos.mjs'
 import {
   canUseAxCollector,
   captureDesktopSample,
@@ -1797,4 +1804,127 @@ test('resolveAxFocusTarget normalizes focus tokens across darwin, win32, linux X
     resolveAxFocusTarget(null, { platform: 'linux', sessionType: 'wayland', excludePid: 1 }),
     { pid: null, allowActiveDiscovery: true, sessionType: 'wayland' },
   )
+})
+
+test('classifyMacSystemWindow recognizes localized Dock backdrop via bundleId and Window Server hardware cursor', () => {
+  // Localized Dock (e.g. zh-CN "程序坞") must still be classified as dockBackdrop via bundleIdentifier.
+  assert.deepEqual(
+    classifyMacSystemWindow({ layer: CG_DOCK_WINDOW_LEVEL, owner: '程序坞', bundleId: 'com.apple.dock' }),
+    { dockBackdrop: true, cursorWindow: false },
+  )
+  // English owner fallback still works if bundleIdentifier is unavailable.
+  assert.deepEqual(
+    classifyMacSystemWindow({ layer: CG_DOCK_WINDOW_LEVEL, owner: 'Dock', bundleId: '' }),
+    { dockBackdrop: true, cursorWindow: false },
+  )
+  // Other layer-20 apps must NEVER be ignored as dockBackdrop.
+  assert.deepEqual(
+    classifyMacSystemWindow({ layer: CG_DOCK_WINDOW_LEVEL, owner: 'OverlayApp', bundleId: 'com.example.overlay' }),
+    { dockBackdrop: false, cursorWindow: false },
+  )
+  // Dock at a different layer (e.g. a popup menu) is not the full-screen backdrop.
+  assert.deepEqual(
+    classifyMacSystemWindow({ layer: 101, owner: '程序坞', bundleId: 'com.apple.dock' }),
+    { dockBackdrop: false, cursorWindow: false },
+  )
+  // Hardware cursor sprite at kCGCursorWindowLevel is ignored as cursorWindow, not a real occluder.
+  assert.deepEqual(
+    classifyMacSystemWindow({ layer: CG_CURSOR_WINDOW_LEVEL, owner: 'Window Server', bundleId: '' }),
+    { dockBackdrop: false, cursorWindow: true },
+  )
+  // Real menu bar window at layer 24 remains an occluder.
+  assert.deepEqual(
+    classifyMacSystemWindow({ layer: 24, owner: 'Window Server', bundleId: '' }),
+    { dockBackdrop: false, cursorWindow: false },
+  )
+  // A regular app with a bundleId at cursor level is not treated as the Window Server cursor.
+  assert.deepEqual(
+    classifyMacSystemWindow({ layer: CG_CURSOR_WINDOW_LEVEL, owner: 'ForeignApp', bundleId: 'com.example.app' }),
+    { dockBackdrop: false, cursorWindow: false },
+  )
+})
+
+test('unknown or conflicting window identities remain occluders at system levels', () => {
+  for (const win of [
+    { layer: CG_CURSOR_WINDOW_LEVEL, owner: '' },
+    { layer: CG_CURSOR_WINDOW_LEVEL, owner: 'Overlay' },
+    { layer: CG_CURSOR_WINDOW_LEVEL, owner: 'Window Server', bundleId: 'com.example.overlay' },
+    { layer: CG_DOCK_WINDOW_LEVEL, owner: 'Dock', bundleId: 'com.example.overlay' },
+  ]) {
+    assert.deepEqual(classifyMacSystemWindow(win), { dockBackdrop: false, cursorWindow: false })
+  }
+})
+
+test('snapshot and hitTest ignore dockBackdrop and cursorWindow so controls and password protection still work', () => {
+  const nodes = new Map([
+    ['app', { AXRole: 'AXApplication' }],
+    [
+      'win1',
+      {
+        cgWinId: 101,
+        AXRole: 'AXWindow',
+        rect: { x: 100, y: 100, width: 800, height: 600 },
+        children: ['btn1', 'pwd1'],
+      },
+    ],
+    [
+      'btn1',
+      {
+        parent: 'win1',
+        window: 'win1',
+        AXRole: 'AXButton',
+        AXTitle: 'Continue',
+        AXEnabled: true,
+        rect: { x: 200, y: 200, width: 100, height: 32 },
+      },
+    ],
+    [
+      'pwd1',
+      {
+        parent: 'win1',
+        window: 'win1',
+        AXRole: 'AXTextField',
+        AXSubrole: 'AXSecureTextField',
+        rect: { x: 200, y: 260, width: 200, height: 30 },
+      },
+    ],
+  ])
+  const dockFlags = classifyMacSystemWindow({ layer: CG_DOCK_WINDOW_LEVEL, owner: '程序坞', bundleId: 'com.apple.dock' })
+  const cursorFlags = classifyMacSystemWindow({ layer: CG_CURSOR_WINDOW_LEVEL, owner: 'Window Server', bundleId: '' })
+  // Cursor sits directly on top of btn1 center (250, 216), and Dock spans the whole display.
+  const windows = [
+    { id: 2, pid: 418, layer: CG_CURSOR_WINDOW_LEVEL, alpha: 1, rect: { x: 242, y: 208, width: 28, height: 40 }, ...cursorFlags },
+    { id: 27, pid: 696, layer: CG_DOCK_WINDOW_LEVEL, alpha: 1, rect: { x: 0, y: 0, width: 1728, height: 1080 }, ...dockFlags },
+    { id: 101, pid: 5000, layer: 0, alpha: 1, rect: { x: 100, y: 100, width: 800, height: 600 } },
+  ]
+  const hitMap = new Map([['250,216', 'btn1']])
+  const api = makeFakeApi({ pid: 5000, windows, nodes, hitMap })
+  const reader = createMacAxReader(api)
+
+  const area = { x: 0, y: 0, width: 1728, height: 1080 }
+  const snap = reader.snapshot({ pid: 5000, area })
+  assert.equal(snap.ok, true)
+  assert.equal(snap.stats.occluderCount, 0)
+  assert.equal(snap.observation.candidates.length, 1)
+  assert.equal(snap.observation.candidates[0].name, 'Continue')
+  assert.equal(snap.observation.protectedRects.length, 1)
+
+  const binding = snap.observation.bindings[snap.observation.candidates[0].id]
+  const hit = reader.hitTest({
+    binding,
+    point: { x: 250, y: 216 },
+    area,
+  })
+  assert.equal(hit.ok, true)
+  assert.equal(hit.matched, true)
+
+  // A second window at the cursor level covers the button but not the password field.
+  const overlay = classifyMacSystemWindow({ layer: CG_CURSOR_WINDOW_LEVEL, owner: 'Overlay' })
+  windows.unshift({ ...windows[0], id: 3, pid: 999, ...overlay })
+  const blocked = reader.hitTest({ binding, point: { x: 250, y: 216 }, area })
+  assert.equal(blocked.reason, 'occluded_by_window')
+  const covered = reader.snapshot({ pid: 5000, area })
+  assert.equal(covered.observation.candidates.length, 0)
+  assert.equal(covered.observation.protectedRects.length, 1)
+  assert.equal(api.activeRefs, 0)
 })

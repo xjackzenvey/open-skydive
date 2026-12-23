@@ -5,7 +5,9 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSy
 import { devNull } from 'node:os'
 import { join } from 'node:path'
 import { providerHost } from '../src/key-detect.mjs'
+import { isCodexEffort } from '../src/openai-models.mjs'
 import { isOllamaCloudModel } from './local-discovery.mjs'
+import { qwenDraft, qwenSettings } from './live/config.mjs'
 import { loadConfig } from './config.mjs'
 import { isLoopbackUrl, isPrivateNetworkUrl } from './chat-vision.mjs'
 import { DEFAULT_GEMINI_MODEL, normalizeGeminiModel } from './gemini-vision.mjs'
@@ -40,13 +42,17 @@ function connection(input) {
     if (rawModel && !/^[a-z0-9][a-z0-9._+/:@-]{0,159}$/i.test(rawModel)) {
       throw Error('Enter a valid model ID.')
     }
-    return { provider: 'codex', token: '', model: rawModel, alternate: '', baseUrl: '' }
+    const effort = input.effort ?? 'low'
+    if (!isCodexEffort(effort)) throw Error('Choose a valid Codex reasoning level.')
+    return { provider: 'codex', token: '', model: rawModel, effort, alternate: '', baseUrl: '' }
   }
   const localProvider = provider === 'ollama' || provider === 'lmstudio'
+  const baseUrl = provider === 'proxy' ? proxyUrl(input.baseUrl) : ''
+  const localCustomChat = input.protocol === 'chat' && isLoopbackUrl(baseUrl)
   const token = typeof input.token === 'string' ? input.token.trim() : ''
   if (token) {
     if (!/^[\x21-\x7e]{1,4096}$/.test(token)) throw Error('Enter a valid API key.')
-  } else if (!localProvider) {
+  } else if (!localProvider && !localCustomChat) {
     throw Error('Enter a valid API key.')
   }
   if (provider === 'deepseek') return { provider, token }
@@ -86,7 +92,6 @@ function connection(input) {
   }
   const protocol = provider === 'proxy' ? input.protocol ?? 'responses' : null
   if (provider === 'proxy' && !['responses', 'chat'].includes(protocol)) throw Error('Choose an API protocol.')
-  const baseUrl = provider === 'proxy' ? proxyUrl(input.baseUrl) : ''
   if (protocol === 'chat') return { provider, token, model, protocol, baseUrl }
   const alternate =
     input.alternate == null || (typeof input.alternate === 'string' && !input.alternate.trim())
@@ -96,18 +101,25 @@ function connection(input) {
 }
 
 export function draftConfig(input, base = {}) {
-  const { provider, token, baseUrl, model, alternate, protocol } = connection(input)
+  const { provider, token, baseUrl, model, alternate, protocol, effort } = connection(input)
   // Neither the project .env nor inherited variables may fill missing keys.
   const local = {
     SKYDIVE_ASR_DIR: base.voicePath,
     SKYDIVE_OCR_LANG: base.ocrLang,
     SKYDIVE_PROVIDER: provider,
     VALEN_DISABLED: '1',
+    ...(provider === 'openai' && base.openaiRealtimeModel
+      ? { OPENAI_REALTIME_MODEL: base.openaiRealtimeModel }
+      : {}),
+    ...(provider === 'openai' && base.openaiRealtimeVoice
+      ? { OPENAI_REALTIME_VOICE: base.openaiRealtimeVoice }
+      : {}),
   }
   if (provider === 'codex')
     return loadConfig(devNull, {
       ...local,
       SKYDIVE_CODEX_ENABLED: '1',
+      SKYDIVE_CODEX_EFFORT: effort,
       ...(model ? { SKYDIVE_CODEX_MODEL: model } : {}),
     })
   if (provider === 'deepseek') return loadConfig(devNull, { ...local, DEEPSEEK_API_KEY: token })
@@ -125,8 +137,18 @@ export function draftConfig(input, base = {}) {
   })
 }
 
-export function createSetup({ safeStorage, directory, base, platform = process.platform }) {
-  const file = join(directory, 'connection.json')
+export function createSetup(options) {
+  return connectionStore(options, 'connection.json', connection, draftConfig)
+}
+
+export function createQwenSetup(options) {
+  return connectionStore(options, 'qwen-live.json', qwenDraft, (draft) =>
+    qwenSettings(draft, options.preferences),
+  )
+}
+
+function connectionStore({ safeStorage, directory, base, platform = process.platform }, filename, normalize, build) {
+  const file = join(directory, filename)
   let config = base
   let source = 'default'
   let unreadable = false
@@ -151,7 +173,12 @@ export function createSetup({ safeStorage, directory, base, platform = process.p
   }
   // Even probing encryption can display a Keychain password dialog on macOS.
   // Advertise the option first. Check actual availability only on explicit use.
-  const status = () => ({ canPersist: platform === 'darwin' || canPersist(), source, unreadable })
+  const status = () => ({
+    canPersist: platform === 'darwin' || canPersist(),
+    source,
+    unreadable,
+    ...(config?.codexEnabled && { codexModel: config.codexModel, codexEffort: config.codexEffort }),
+  })
 
   function restore(explicit) {
     try {
@@ -174,7 +201,7 @@ export function createSetup({ safeStorage, directory, base, platform = process.p
       const { payload, checksum } = JSON.parse(safeStorage.decryptString(bytes))
       // Also catch damaged plaintext from backends without integrity checks.
       if (typeof payload !== 'string' || digest(payload) !== checksum) throw Error(failed)
-      config = draftConfig(JSON.parse(payload), base)
+      config = build(normalize(JSON.parse(payload)), base)
       source = 'saved'
       unreadable = false
     } catch {
@@ -226,8 +253,8 @@ export function createSetup({ safeStorage, directory, base, platform = process.p
   }
 
   function save(input) {
-    const settings = connection(input)
-    const next = draftConfig(settings, base)
+    const settings = normalize(input, config)
+    const next = build(settings, base)
     const persist = input.persist === true
     if (persist) store(settings)
     config = next

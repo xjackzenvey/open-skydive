@@ -1,4 +1,4 @@
-// Exclusive PCM16 playback queue for Gemini Live downlink audio (24 kHz default).
+// Exclusive PCM16 playback queue for Live / Realtime downlink audio (24 kHz default).
 export function decodePcm16Base64(base64) {
   if (typeof base64 !== 'string' || !base64) return new Float32Array(0)
   let bytes
@@ -25,13 +25,15 @@ export class LiveAudioPlayer {
     this.context = null
     this.sampleRate = 24000
     this.nextTime = 0
+    this.itemId = ''
+    this.itemBufferedSamples = 0
     this.sessionId = ''
     this.turnId = ''
     this.sources = new Set()
     this.playing = false
   }
 
-  enqueue({ data, sampleRate = 24000, sessionId = '', turnId = '' } = {}) {
+  enqueue({ data, sampleRate = 24000, sessionId = '', turnId = '', itemId = '', playbackSeq } = {}) {
     const samples = decodePcm16Base64(data)
     if (!samples.length || typeof this.AudioContextCtor !== 'function') return false
     if (sessionId !== this.sessionId || turnId !== this.turnId) {
@@ -60,14 +62,20 @@ export class LiveAudioPlayer {
     source.connect(this.context.destination)
     const now = this.context.currentTime ?? 0
     const startAt = Math.max(now, this.nextTime)
+    if (itemId !== this.itemId) {
+      this.itemId = itemId
+      this.itemBufferedSamples = 0
+    }
+    this.itemBufferedSamples += samples.length
     this.nextTime = startAt + samples.length / sampleRate
+    this.playbackSeq = playbackSeq
     this.sources.add(source)
     this.playing = true
     source.onended = () => {
       this.sources.delete(source)
       if (!this.sources.size) {
         this.playing = false
-        this.onIdle?.({ sessionId: this.sessionId, turnId: this.turnId })
+        this.onIdle?.({ sessionId: this.sessionId, turnId: this.turnId, playbackSeq: this.playbackSeq })
       }
       try {
         source.disconnect?.()
@@ -75,6 +83,21 @@ export class LiveAudioPlayer {
     }
     source.start(startAt)
     return true
+  }
+
+  playedMs() {
+    if (!this.context || !this.itemBufferedSamples) return 0
+    // Only the unplayed tail is still queued. Gaps between chunks are silence.
+    const queued = Math.max(0, this.nextTime - this.context.currentTime)
+    const played = this.itemBufferedSamples / this.sampleRate - queued
+    return Math.max(0, Math.floor(played * 1000 + 1e-6))
+  }
+
+  stopPlayback({ sessionId, turnId, itemId }) {
+    if (sessionId !== this.sessionId || turnId !== this.turnId) return 0
+    const playedMs = itemId === this.itemId ? this.playedMs() : 0
+    this.stop()
+    return playedMs
   }
 
   stop() {
@@ -87,6 +110,8 @@ export class LiveAudioPlayer {
       } catch {}
     }
     this.nextTime = 0
+    this.itemId = ''
+    this.itemBufferedSamples = 0
     this.playing = false
   }
 

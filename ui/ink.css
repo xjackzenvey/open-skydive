@@ -121,3 +121,69 @@
     transform: translate(-50%, -50%) scale(1.65);
   }
 }
+#control-numbers {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 8;
+}
+.control-number-ring {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2.5px solid #235bff;
+  border-radius: 8px;
+  background: #235bff18;
+  box-shadow: 0 0 0 1px #ffffffcc inset;
+  pointer-events: none;
+}
+.control-number-badge {
+  position: absolute;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  background: #132238eb;
+  color: #ffffff;
+  border: 1.5px solid #ffffffdd;
+  box-shadow: 0 2px 6px #071b4252;
+  font:
+    700 12px/17px ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    system-ui,
+    sans-serif;
+  text-align: center;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translate(-24%, -62%);
+}
+.control-number-badge.edge-top {
+  transform: translate(-24%, 4%);
+}
+.control-number-badge.edge-left {
+  transform: translate(4%, -62%);
+}
+.control-number-badge.edge-top.edge-left {
+  transform: translate(4%, 4%);
+}
+.control-number-badge.edge-right {
+  transform: translate(-96%, -62%);
+}
+.control-number-badge.edge-top.edge-right {
+  transform: translate(-96%, 4%);
+}
+.control-number-badge.disambiguate {
+  background: #235bff;
+  border-color: #ffffff;
+  box-shadow:
+    0 2px 8px #071b4266,
+    0 0 0 2px #235bff40;
+  font-size: 13px;
+  min-width: 22px;
+  height: 22px;
+  line-height: 19px;
+}

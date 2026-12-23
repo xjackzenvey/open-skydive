@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { isLoopbackUrl, isPrivateNetworkUrl } from './chat-vision.mjs'
+import { DEFAULT_GEMINI_MODEL } from './gemini-vision.mjs'
 import { tesseractEnv } from './ocr.mjs'
-import { resolveVoice } from './speech.mjs'
+import { listSpeechPacks, resolveVoice } from './speech.mjs'
 import { isWaylandPortalDisabled, isWaylandSession, waylandPortalHelperPath, waylandProbeEnv } from './wayland.mjs'
 import { pickOfflineVoice, probeLocalTts } from './tts.mjs'
 
@@ -160,7 +161,7 @@ function checkPlatformPermissions(platform, env, systemPreferences, arch) {
 function checkModels(config) {
   const ready = []
   if (config?.deepseekKey) ready.push('DeepSeek Vision')
-  if (config?.geminiKey) ready.push(`Gemini (${config.geminiModel || 'gemini-2.5-flash'})`)
+  if (config?.geminiKey) ready.push(`Gemini (${config.geminiModel || DEFAULT_GEMINI_MODEL})`)
   if (config?.anthropicKey) ready.push(`Anthropic (${config.anthropicModel || 'claude-sonnet-4-5'})`)
   if (config?.chatUrl && (config.chatKey || isLoopbackUrl(config.chatUrl) || isPrivateNetworkUrl(config.chatUrl)))
     ready.push(`Chat (${config.chatModel || 'local'} @ ${config.chatUrl.origin})`)
@@ -280,19 +281,32 @@ export async function runDoctor({
   appRoot,
   checkTts = probeLocalTts,
 } = {}) {
-  const resolvedVoice = checkVoice
-    ? null
-    : resolveVoice({ voicePath: config?.voicePath, env, resourcesPath, appRoot })
-  const voiceReady = checkVoice
-    ? Boolean(checkVoice(config?.voicePath || env.SKYDIVE_ASR_DIR))
-    : Boolean(resolvedVoice)
-  const voiceDetail = !voiceReady
-    ? 'not installed (optional)'
-    : resolvedVoice?.source === 'bundled'
-      ? 'Sherpa-ONNX (Mandarin & English) ready (bundled)'
+  const explicitVoicePath = config?.voicePath || env.SKYDIVE_ASR_DIR
+  const customVoiceCheck = typeof checkVoice === 'function'
+  const resolveOpts = { voicePath: explicitVoicePath, env, resourcesPath, appRoot }
+  const resolvedVoice = customVoiceCheck ? null : resolveVoice(resolveOpts)
+  const packs = customVoiceCheck ? null : listSpeechPacks(resolveOpts)
+  const zhEnPack = customVoiceCheck ? null : packs.find((p) => p.id === 'zh-en')
+  const multiPack = customVoiceCheck ? null : packs.find((p) => p.id === 'multilingual')
+  const zhEnReady = customVoiceCheck ? Boolean(checkVoice(explicitVoicePath)) : Boolean(zhEnPack?.installed)
+  const multilingualReady = customVoiceCheck ? false : Boolean(multiPack?.installed)
+  const voiceReady = zhEnReady || multilingualReady || Boolean(resolvedVoice)
+  const sourceTag =
+    resolvedVoice?.source === 'bundled'
+      ? ' (bundled)'
       : resolvedVoice?.source === 'env'
-        ? 'Sherpa-ONNX (Mandarin & English) ready (custom)'
-        : 'Sherpa-ONNX (Mandarin & English) ready'
+        ? ' (custom)'
+        : ''
+  const speechDetail = voiceReady
+    ? [
+        zhEnReady ? 'Sherpa-ONNX (Mandarin & English)' : '',
+        multilingualReady ? 'Whisper Base + Silero VAD (bn/hi/pl/zh/en/auto)' : '',
+      ]
+        .filter(Boolean)
+        .join(' + ') +
+      ' ready' +
+      sourceTag
+    : 'not installed (optional)'
   const waylandChecks = platform === 'linux' && isWaylandSession(env) ? [await checkWaylandPortal(exec, env)] : []
   const checks = [
     checkNode(nodeVersion),
@@ -303,7 +317,7 @@ export async function runDoctor({
       id: 'speech',
       label: 'Offline Speech Pack',
       status: voiceReady ? 'ok' : 'warn',
-      detail: voiceDetail,
+      detail: speechDetail,
       fix: voiceReady ? '' : 'Run `npm run voice:install` or click Settings → Download speech pack.',
     },
     await checkLocalTts(checkTts, platform, env),

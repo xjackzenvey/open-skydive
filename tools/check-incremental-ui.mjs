@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { GuidedWalkthrough } from '../desktop/walkthrough.mjs'
 import assert from 'node:assert/strict'
 import { MAC_SETTINGS_URLS, runDoctor } from '../desktop/doctor.mjs'
 import { openPractice } from './launch-practice.mjs'
@@ -91,6 +95,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
     })
     const empty = {
       platform: 'darwin',
+      macOnboarding: location.search.includes('mac-start'),
       settings: { mode: 'local', desktop: false, speed: 'normal' },
       connection: { source: 'default', canPersist: true },
       canInstallVoice: true,
@@ -103,6 +108,21 @@ export async function checkIncrementalUI(browser, origin, lang) {
     window.calls = []
     window.openedSettings = []
     let doctorLoads = 0
+    const installedPacks = { 'zh-en': !fresh, multilingual: false }
+    let speechPack = 'zh-en'
+    let speechLanguage = location.search.includes('lang=en') ? 'en' : 'zh'
+    const speechSnapshot = () => {
+      const effectivePack = ['bn', 'hi', 'pl', 'auto'].includes(speechLanguage) ? 'multilingual' : speechPack
+      return {
+        voice: installedPacks[effectivePack],
+        speechPack: effectivePack,
+        speechLanguage,
+        speechPacks: [
+          { id: 'zh-en', installed: installedPacks['zh-en'] },
+          { id: 'multilingual', installed: installedPacks.multilingual },
+        ],
+      }
+    }
     window.sky = {
       audio(samples, id) {
         window.testAudioId = id
@@ -110,18 +130,25 @@ export async function checkIncrementalUI(browser, origin, lang) {
       listen(callback) {
         window.receive = callback
       },
-      reply() {},
+      reply(id, value) {
+        window.lastReply = { id, value }
+      },
       async call(op, data) {
         window.calls.push(op)
-        if (op === 'boot' && fresh) return empty
+        if (op === 'boot' && fresh) return { ...empty, ...speechSnapshot() }
         if (op === 'exit') return window.receive('configured', empty.settings)
         if (op === 'importVoice') {
           if (window.importError) return { error: window.importError }
-          return window.importResult || { canceled: true }
+          if (!window.importResult) return { canceled: true }
+          installedPacks[data.pack] = true
+          return { ...window.importResult, ...speechSnapshot() }
         }
         if (op === 'installVoice') {
-          if (!window.holdDownload) return { voice: true }
-          window.downloadMode = data
+          if (!window.holdDownload) {
+            installedPacks[data.pack] = true
+            return speechSnapshot()
+          }
+          window.downloadMode = data.mode
           return new Promise((resolve) => { window.finishDownload = resolve })
         }
         if (op === 'testMic') return (window.testingMic = data)
@@ -130,7 +157,12 @@ export async function checkIncrementalUI(browser, origin, lang) {
           window.phraseId = data.stop ? null : data.id
           return true
         }
-        if (op === 'permissions') return { accessibility: false, screen: true }
+        if (op === 'permissions') return window.macPermissions ?? { accessibility: false, screen: true, canRevealApp: true, canReauthorize: true }
+        if (op === 'macRequestPermission' || op === 'macReauthorize') {
+          window.macRequests ??= []
+          window.macRequests.push([op, data.kind])
+          return op === 'macRequestPermission'
+        }
         if (op === 'doctor') {
           doctorLoads++
           if (doctorLoads > 1) {
@@ -154,6 +186,54 @@ export async function checkIncrementalUI(browser, origin, lang) {
         if (op === 'openSettings') {
           window.openedSettings.push(data)
           return true
+        }
+        if (op === 'workflowList') {
+          window.mockWorkflows ??= []
+          return window.mockWorkflows.slice()
+        }
+        if (op === 'workflowLastDraft') {
+          return window.mockWorkflowDraft ?? null
+        }
+        if (op === 'workflowSave') {
+          window.mockWorkflows ??= []
+          if (JSON.stringify(data).includes('sk-')) return { error: '检测到凭据、令牌或原始截图数据，已拒绝保存或导出' }
+          const saved = { ...data, id: data.id || 'wf-1', updatedAt: new Date().toISOString() }
+          const idx = window.mockWorkflows.findIndex((w) => w.id === saved.id)
+          if (idx >= 0) window.mockWorkflows[idx] = saved
+          else window.mockWorkflows.unshift(saved)
+          window.receive('workflowsChanged', window.mockWorkflows.slice())
+          return saved
+        }
+        if (op === 'workflowDelete') {
+          window.mockWorkflows = (window.mockWorkflows ?? []).filter((w) => w.id !== data)
+          window.receive('workflowsChanged', window.mockWorkflows.slice())
+          return { removed: true, workflows: window.mockWorkflows.slice() }
+        }
+        if (op === 'workflowExport') {
+          return JSON.stringify({ format: 'open-skydive-workflows', version: 1, workflows: window.mockWorkflows ?? [] }, null, 2)
+        }
+        if (op === 'workflowImport') {
+          const raw = typeof data === 'string' ? data : data?.json || ''
+          if (raw.includes('__proto__') || raw.includes('sk-')) {
+            return { error: '检测到非法字段名或敏感凭据，已拒绝导入' }
+          }
+          const parsed = JSON.parse(raw)
+          window.mockWorkflows = parsed.workflows || []
+          window.receive('workflowsChanged', window.mockWorkflows.slice())
+          return { imported: window.mockWorkflows, workflows: window.mockWorkflows.slice() }
+        }
+        if (op === 'workflowRun') {
+          window.workflowRuns ??= []
+          window.workflowRuns.push(data)
+          return { status: 'started', workflow: (window.mockWorkflows ?? [])[0] || { id: data.id }, voice: data.voice === true }
+        }
+        if (op === 'workflowDisambiguate') {
+          window.workflowDisambigs ??= []
+          window.workflowDisambigs.push(data)
+          return { ok: true }
+        }
+        if (op === 'workflowCancelPending') {
+          return { ok: true }
         }
         if (op === 'boot' && location.search.includes('locked'))
           return { ...empty, standby: true, connection: { source: 'locked' } }
@@ -246,6 +326,19 @@ export async function checkIncrementalUI(browser, origin, lang) {
               model: 'gemini-live-1',
               endpoint: 'https://generativelanguage.googleapis.com',
             },
+            ...(location.search.includes('qwen-mic')
+              ? { qwenLive: { configured: true, inputMode: 'microphone', modes: ['microphone'], model: 'qwen', endpoint: 'mock' } }
+              : {}),
+            ...(location.search.includes('no-openai-realtime')
+              ? {}
+              : {
+                  openaiRealtime: {
+                    configured: true,
+                    model: 'gpt-realtime',
+                    voice: 'alloy',
+                    endpoint: 'https://api.openai.com',
+                  },
+                }),
           }
         if (op === 'setTrayPreferences') {
           window.trayPrefs ??= []
@@ -496,10 +589,12 @@ export async function checkIncrementalUI(browser, origin, lang) {
         if (op === 'liveStart') {
           window.liveStarts ??= []
           window.liveStarts.push(data)
+          const provider = data?.provider === 'openai' ? 'openai' : 'gemini'
           const st = {
+            provider,
             state: 'ready',
             ready: true,
-            sessionId: 'live-ui-1',
+            sessionId: provider === 'openai' ? 'rt-ui-1' : 'live-ui-1',
             turnId: 't1',
             screenSharing: false,
             speaking: false,
@@ -511,10 +606,13 @@ export async function checkIncrementalUI(browser, origin, lang) {
         if (op === 'liveScreenShare') {
           window.liveShares ??= []
           window.liveShares.push(data)
+          const lastStart = window.liveStarts?.at(-1)
+          const provider = lastStart?.provider === 'openai' ? 'openai' : 'gemini'
           const st = {
+            provider,
             state: 'ready',
             ready: true,
-            sessionId: 'live-ui-1',
+            sessionId: provider === 'openai' ? 'rt-ui-1' : 'live-ui-1',
             turnId: 't1',
             screenSharing: Boolean(data?.enabled),
             speaking: false,
@@ -525,13 +623,30 @@ export async function checkIncrementalUI(browser, origin, lang) {
         }
         if (op === 'liveStop') {
           window.liveStops = (window.liveStops || 0) + 1
-          const st = { state: 'disconnected', ready: false, screenSharing: false, speaking: false, micActive: false }
+          const st = { provider: null, state: 'disconnected', ready: false, screenSharing: false, speaking: false, micActive: false, paused: null }
           window.receive('liveState', st)
           return st
         }
         if (op === 'liveInterrupt') {
           window.liveInterrupts = (window.liveInterrupts || 0) + 1
           return { state: 'ready', ready: true, sessionId: 'live-ui-1', turnId: 't2', screenSharing: false, speaking: false, micActive: true }
+        }
+        if (op === 'liveContinue' || op === 'liveDismissPaused') {
+          window.liveChoices ??= []
+          window.liveChoices.push({ op, data })
+          const st = {
+            provider: data.sessionId === 'rt-ui-1' ? 'openai' : 'gemini',
+            state: 'ready',
+            ready: true,
+            sessionId: data.sessionId,
+            turnId: 'after-' + data.turnId,
+            screenSharing: true,
+            speaking: false,
+            micActive: true,
+            paused: null,
+          }
+          window.receive('liveState', st)
+          return st
         }
         if (op === 'livePlaybackEnded') {
           window.livePlaybackEnded = (window.livePlaybackEnded || 0) + 1
@@ -544,8 +659,11 @@ export async function checkIncrementalUI(browser, origin, lang) {
         }
         if (op === 'setSpeechPrefs') {
           window.speechPrefs = data
+          if (data?.speechPack) speechPack = data.speechPack
+          if (data?.speechLanguage) speechLanguage = data.speechLanguage
           return {
             speechWarmup: data.speechWarmup !== false,
+            ...speechSnapshot(),
             tts: {
               available: true,
               enabled: Boolean(data.ttsEnabled),
@@ -571,6 +689,101 @@ export async function checkIncrementalUI(browser, origin, lang) {
     if (process.env.SKYDIVE_SCREENSHOTS)
       await page.screenshot({ path: process.env.SKYDIVE_SCREENSHOTS + '/' + name + '-' + lang + '.png' })
   }
+  await page.setViewportSize({ width: 506, height: 540 })
+  await page.goto(url + '&fresh&mac-start')
+  await $('macIntro').waitFor()
+  await screenshot('mac-welcome')
+  await $('macNext').click()
+  await $('macAccess').waitFor()
+  await page.evaluate(() => { window.macPermissions = { accessibility: false, screen: false, canReauthorize: true } })
+  await $('macCheck').click()
+  assert(await $('macRepairScreen').isHidden())
+  assert(await $('macRepairControl').isHidden())
+  assert.equal(await page.evaluate(() => window.macRequests), undefined)
+  await screenshot('mac-access')
+  assert(await $('macNext').isDisabled())
+  await $('macScreen').click()
+  await $('macRepairScreen').waitFor()
+  assert.deepEqual(await page.evaluate(() => window.openedSettings), [])
+  assert(await $('macRepairControl').isHidden())
+  await $('macScreen').click()
+  assert.deepEqual(await page.evaluate(() => window.openedSettings), ['screen'])
+  await $('macRepairScreen').click()
+  await $('macAccessibility').click()
+  await $('macRepairControl').waitFor()
+  assert.deepEqual(await page.evaluate(() => window.macRequests), [
+    ['macRequestPermission', 'screen'], ['macReauthorize', 'screen'], ['macRequestPermission', 'accessibility'],
+  ])
+  assert(await $('macNext').isDisabled())
+  await screenshot('mac-repair')
+  assert(await $('macNext').evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight))
+  assert(await $('macScreen').evaluate((el) => el.getBoundingClientRect().right <= innerWidth))
+  assert(await $('macAccessibility').evaluate((el) => el.getBoundingClientRect().right <= innerWidth))
+  await $('macMore').click()
+  await $('macTools').waitFor()
+  await $('launchBack').click()
+  await $('macAccess').waitFor()
+  await page.reload()
+  await $('macAccess').waitFor()
+  await page.evaluate(() => { window.macPermissions = { accessibility: true, screen: true } })
+  await $('macCheck').click()
+  await $('macNext').click()
+  await screenshot('mac-mic')
+  await $('macNext').click()
+  await $('macKeys').waitFor()
+  await $('macNext').click()
+  await screenshot('mac-ready')
+  await $('macNext').click()
+  assert(await page.evaluate(() => window.calls.includes('macHide') &&
+    !window.calls.some((op) => ['configure', 'mic', 'macRequestPermission', 'macReauthorize'].includes(op))))
+  // Replacing an ad-hoc build can invalidate access after setup was completed.
+  await page.reload()
+  await $('macAccess').waitFor()
+  assert.equal(await page.evaluate(() => window.macRequests), undefined)
+  await page.evaluate(() => {
+    window.macPermissions = { accessibility: true, screen: true }
+    window.dispatchEvent(new Event('focus'))
+  })
+  await $('macNext').click()
+  await page.setViewportSize({ width: 510, height: 96 })
+  await $('macText').waitFor()
+  await screenshot('mac-bar')
+  await emit('voiceToggle', { fromTray: true })
+  assert(await page.evaluate(() => !window.calls.some((op) => ['configure', 'mic'].includes(op))))
+  await $('macText').fill('把页面往上翻')
+  await $('macText').press('Enter')
+  assert.equal(await page.evaluate(() => window.applied.mode), 'local')
+  assert.deepEqual(await page.evaluate(() => window.submittedCommands), ['把页面往上翻'])
+  await emit('configured', { mode: 'local', desktop: false })
+  assert(await $('macBar').isVisible())
+  assert(await $('welcome').isHidden())
+  await page.setViewportSize({ width: 620, height: 820 })
+  await $('macModels').click()
+  assert(await $('launchKey').isHidden())
+  await screenshot('mac-connect')
+  await $('launchApiKey').click()
+  await $('launchGemini').click()
+  await screenshot('mac-gemini')
+  await $('launchPresets').getByText('gemini-4-carbon').click()
+  await $('launchKey').fill('AIzaLocalTestKey')
+  await $('launchTest').click()
+  assert.equal(await page.evaluate(() => window.testedConnections.at(-1).model), 'gemini-4-carbon')
+  await $('launchOpenAI').click()
+  assert.equal(await $('launchKey').inputValue(), '')
+  await $('launchModelId').fill('custom-vision')
+  await $('launchKey').fill('local-openai-test')
+  assert(await $('launchStart').isHidden())
+  await $('launchSaveApiKey').click()
+  await $('launchStart').waitFor()
+  assert.match(await $('launchModel').innerText(), /custom-vision/)
+  assert.equal(await page.evaluate(() => window.configuredHistory.length), 1)
+  await $('launchBack').click()
+  await $('macMenu').click()
+  await page.setViewportSize({ width: 506, height: 390 })
+  await screenshot('mac-tools')
+  assert(await $('macPractice').isVisible())
+  assert(await $('welcome').isHidden())
+  await page.evaluate(() => localStorage.removeItem('macSetupV4'))
   await page.setViewportSize({ width: 1120, height: 820 })
   await page.goto(url + '&fresh&setup-error')
   await page.waitForSelector('body[data-ready=yes]')
@@ -707,6 +920,54 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await startPhrase()
   await page.evaluate(() => window.dispatchEvent(new Event('blur')))
   assert.equal(await page.evaluate(() => window.phraseId), null)
+  // Multilingual pack selection, failed offline SHA-256 import rollback, native bn/hi/auto phrase test,
+  // and shared language sync between #launchAudio and Settings.
+  await $('launchSpeechLang').selectOption('bn')
+  assert.equal(await $('launchSpeechPack').inputValue(), 'multilingual')
+  assert(await $('checkPhrase').isDisabled())
+  assert.match(await $('launchVoice').innerText(), /198 MB/)
+  assert(await $('launchImportVoice').isVisible())
+  await page.evaluate(() => { window.importError = '离线语音归档校验失败，请确认文件完整且为官方语音包' })
+  await $('launchImportVoice').click()
+  assert.equal(await $('launchVoiceState').getAttribute('data-ready'), 'false')
+  assert.match(await $('launchVoiceState').innerText(), lang === 'en' ? /SHA-256/ : /校验失败/)
+  // Switching back to zh/en keeps the already-installed default zh-en pack ready!
+  await $('launchSpeechLang').selectOption(lang === 'en' ? 'en' : 'zh')
+  assert.equal(await $('launchSpeechPack').inputValue(), 'zh-en')
+  await page.waitForSelector('#launchVoiceState[data-ready=true]')
+  assert(await $('checkPhrase').isEnabled())
+  // Import multilingual archive cleanly and verify native Bengali, Hindi and auto phrase tests have zero side effects.
+  await $('launchSpeechLang').selectOption('bn')
+  await page.evaluate(() => { delete window.importError; window.importResult = { voice: true, voiceSource: 'cache' } })
+  await $('launchImportVoice').click()
+  await page.waitForSelector('#launchVoiceState[data-ready=true]')
+  assert(await $('checkPhrase').isEnabled())
+  assert((await $('phraseResult').innerText()).includes('নিচে স্ক্রোল করুন'))
+  const bnId = await startPhrase()
+  await emit('voiceTest', { id: bnId, text: 'নিচে স্ক্রোল করুন', final: true })
+  assert.match(await $('phraseResult').innerText(), /নিচে স্ক্রোল করুন/)
+  assert.match(await $('phraseResult').innerText(), lang === 'en' ? /Recognized correctly/ : /识别正确/)
+  await $('launchSpeechLang').selectOption('hi')
+  assert((await $('phraseResult').innerText()).includes('नीचे स्क्रॉल करें'))
+  const hiId = await startPhrase()
+  await emit('voiceTest', { id: hiId, text: 'नीचे स्क्रॉल करें', final: true })
+  assert.match(await $('phraseResult').innerText(), /नीचे स्क्रॉल करें/)
+  assert.match(await $('phraseResult').innerText(), lang === 'en' ? /Recognized correctly/ : /识别正确/)
+  await $('launchSpeechLang').selectOption('auto')
+  const autoId = await startPhrase()
+  await emit('voiceTest', { id: autoId, text: 'বাংলা 테스트', final: true })
+  assert.match(await $('phraseResult').innerText(), /বাংলা/)
+  assert.match(await $('phraseResult').innerText(), lang === 'en' ? /No command was run/ : /未触发任何操作/)
+  // Settings shares the exact same language & pack state with #launchAudio.
+  await $('launchSettings').click()
+  await $('advanced').locator('summary').click()
+  assert.equal(await $('speechLanguage').inputValue(), 'auto')
+  assert.equal(await $('speechPack').inputValue(), 'multilingual')
+  await $('speechLanguage').selectOption(lang === 'en' ? 'en' : 'zh')
+  assert.equal(await $('speechPack').inputValue(), 'zh-en')
+  await $('closeSettings').click()
+  assert.equal(await $('launchSpeechLang').inputValue(), lang === 'en' ? 'en' : 'zh')
+  assert.equal(await $('launchSpeechPack').inputValue(), 'zh-en')
   await startPhrase()
   await $('voiceDesktop').click()
   assert.equal(await page.evaluate(() => window.phraseId), null)
@@ -714,7 +975,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.equal(await $('micLevel').evaluate((meter) => meter.value), 0)
   assert.equal(await $('launchOpenAI').getAttribute('aria-pressed'), 'true')
   assert(await $('launchKey').isVisible())
-  await $('launchPermissions').locator('button').click()
+  await $('launchPermissions').getByRole('button', { name: /Accessibility|辅助功能/ }).click()
   assert.deepEqual(await page.evaluate(() => window.openedSettings), ['microphone', 'accessibility'])
   await screenshot('connect')
   await desktopOptions()
@@ -726,8 +987,15 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert(await $('launchTest').isDisabled())
   assert(await $('launchStart').isDisabled())
   await $('launchCustom').click()
-  await $('launchCustomBaseUrl').fill('https://example.invalid/v1')
+  await $('launchCustomBaseUrl').fill('http://127.0.0.2:8080/v1')
   await $('launchCustomModel').fill('example-model')
+  assert(await $('launchCustomApply').isDisabled())
+  await $('launchCustomProtocol').selectOption('chat')
+  assert(await $('launchCustomTest').isEnabled())
+  assert(await $('launchCustomApply').isEnabled())
+  await $('launchCustomBaseUrl').fill('https://example.invalid/v1')
+  assert(await $('launchCustomApply').isDisabled())
+  await $('launchCustomProtocol').selectOption('responses')
   await $('launchCustomKey').fill('dummy-local-fixture')
   assert(await $('launchCustomApply').isEnabled())
   await $('launchReselectIntent').click()
@@ -742,11 +1010,12 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await $('brainDual').click()
   assert.equal(await $('brainDual').getAttribute('aria-pressed'), 'true')
   assert.match(await $('brainHint').innerText(), /独立|independently/)
+  assert.match(await $('launchDisclosure').innerText(), lang === 'en' ? /Microphone audio stays local/ : /麦克风音频留在本机/)
   assert(!(await $('launchPrelocate').isChecked()))
   await emit('voiceToggle')
   assert(
     await page.evaluate(() => window.calls.every((op) =>
-      ['boot', 'anchors', 'installVoice', 'testMic', 'voiceTest', 'permissions', 'openSettings'].includes(op))),
+      ['boot', 'anchors', 'pause', 'installVoice', 'importVoice', 'setSpeechPrefs', 'testMic', 'voiceTest', 'permissions', 'openSettings'].includes(op))),
   )
   await $('launchStart').click()
   await page.waitForSelector('body.desktop')
@@ -1121,6 +1390,72 @@ export async function checkIncrementalUI(browser, origin, lang) {
     else assert.equal(shown, text)
   }
 
+  // A long answer must leave the paused controls visible within the fixed AX dock.
+  await page.setViewportSize({ width: 360, height: 720 })
+  await emit('configured', { ...config, desktop: true, modelSlot: 'deepseek', axTree: true })
+  await page.evaluate(() => { window.calls.length = 0 })
+  const answer = '<b>“resume”</b> '.repeat(40)
+  await emit('state', { phase: 'paused', canRevise: true, followUp: true, text: answer })
+  assert.equal(await $('status').textContent(), answer)
+  assert.equal(await $('pausedLabel').innerText(), lang === 'en' ? 'Paused' : '已暂停')
+  assert.equal(await $('revise').innerText(), lang === 'en' ? 'Revise' : '修改任务')
+  assert.equal(await $('stopLabel').innerText(), lang === 'en' ? 'Stop' : '停止')
+  assert(await $('resumeLabel').isVisible())
+  assert(await $('feedback').evaluate((el) => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth))
+  assert(await $('status').evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+    return el.scrollTop > 0 && el.scrollWidth <= el.clientWidth
+  }))
+  await emit('state', { phase: 'paused', canRevise: true, followUp: true, text: answer + '?' })
+  assert.equal(await $('status').evaluate((el) => el.scrollTop), 0)
+  await $('prompt').press('Enter')
+  await $('revise').click()
+  assert(await $('submit').isDisabled())
+  await $('prompt').press('Enter')
+  await $('prompt').fill('Active')
+  await $('revise').click()
+  assert.deepEqual(await page.evaluate(() => window.calls.filter((op) => op !== 'layout')), [])
+  await $('prompt').press('Enter')
+  assert.equal(await page.evaluate(() => window.submittedCommands.at(-1)), lang === 'en' ? 'Revise: Active' : '改口：Active')
+  await emit('state', { phase: 'paused', followUp: true, text: answer })
+  assert(await $('pausedLabel').isVisible())
+  assert(await $('revise').isHidden())
+  await $('prompt').press('Enter')
+  await $('resume').press('Enter')
+  await $('resume').press('Space')
+  assert.deepEqual(await page.evaluate(() => window.calls.filter((op) => op !== 'layout')), ['submit', 'resume', 'resume'])
+  await emit('state', { phase: 'idle' })
+  assert.equal(await $('status').textContent(), '')
+  assert(await $('revise').isHidden())
+  await page.setViewportSize({ width: 510, height: 720 })
+
+  // Exercise the offline canvas through its own submit path, without the IPC stub.
+  const demo = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  try {
+    await demo.goto(url)
+    await demo.evaluate(() => {
+      const workflow = { id: 'w', name: 'Test', scope: 'canvas', steps: [{ name: 'type', text: '{{title}}' }] }
+      localStorage.setItem('skydive_workflows_v1', JSON.stringify({ version: 1, workflows: [workflow] }))
+    })
+    const prompt = demo.locator('#prompt')
+    await prompt.fill('wait 1200; use forest')
+    await prompt.press('Enter')
+    await demo.waitForSelector('#feedback[data-phase="running"]')
+    const question = lang === 'en' ? 'Can you run workflow Test?' : '能不能运行工作流 Test？'
+    await prompt.fill(question)
+    await prompt.press('Enter')
+    await prompt.press('Enter')
+    assert(await demo.locator('#workflowsPanel').isHidden())
+    assert(await demo.locator('#pausedLabel').isVisible())
+    assert(await demo.locator('#resumeLabel').isVisible())
+    await demo.locator('#stop').press('Enter')
+    await prompt.fill('run workflow Test')
+    await prompt.press('Enter')
+    assert(await demo.locator('#wfParamFields input').isVisible())
+  } finally {
+    await demo.close()
+  }
+
   // The fast visual preset enables spoken steps. Prelocating screen
   // controls before speech always requires its own explicit consent.
   await page.goto(url)
@@ -1306,6 +1641,42 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.match(await $('launchDisclosure').innerText(), /DeepSeek/)
   assert.match(await $('launchDisclosure').innerText(), lang === 'en' ? /control names/ : /名称、父级上下文/)
   assert.match(await $('launchDisclosure').innerText(), lang === 'en' ? /Accessibility permission/ : /辅助功能权限/)
+  // Returning from macOS Settings updates both the badge and the existing AX consent text.
+  await page.evaluate(() => { window.mockTrialPermDeny = true })
+  await $('launchStart').click()
+  await $('launchError').waitFor()
+  assert.match(await $('launchError').innerText(), /Accessibility|辅助功能/)
+  await $('launchPermissions').getByRole('button', { name: /Finder|访达/ }).click()
+  assert.equal(await page.evaluate(() => window.calls.at(-1)), 'revealMacApp')
+  const attempts = () => page.evaluate(() => window.calls.filter(op => op === 'configure').length)
+  const deniedAttempts = await attempts()
+  await page.evaluate(() => {
+    // An older denial must not replace a newer grant.
+    window.macPermissions = new Promise(resolve => { window.finishOldCheck = resolve })
+    window.dispatchEvent(new Event('focus'))
+    window.macPermissions = { accessibility: true, screen: false }
+    window.dispatchEvent(new Event('focus'))
+  })
+  await page.evaluate(() => window.finishOldCheck({ accessibility: false, screen: true }))
+  assert.match(await $('launchPermissions').innerText(), /✓ (Accessibility|辅助功能)/)
+  assert.match(await $('launchPermissions').innerText(), /(Screen Recording|屏幕录制) ↗/)
+  assert(await $('launchError').isHidden(), 'The old Accessibility denial must disappear once granted')
+  assert.doesNotMatch(await $('launchDisclosure').innerText(), /Accessibility permission|辅助功能权限/)
+  assert(await $('launchAx').isChecked())
+  assert.equal(await attempts(), deniedAttempts)
+  const recheck = $('launchPermissions').getByRole('button', { name: /Re-check|重新检查/ })
+  await page.evaluate(() => {
+    window.macPermissions = { accessibility: false, screen: true }
+  })
+  await recheck.click()
+  assert.match(await $('launchDisclosure').innerText(), /Accessibility permission|辅助功能权限/)
+  await page.evaluate(() => {
+    window.mockTrialPermDeny = false
+    window.macPermissions = { accessibility: true, screen: true }
+  })
+  await recheck.click()
+  assert.equal(await $('launchPermissions').locator('button').count(), 0)
+  assert.equal(await attempts(), deniedAttempts)
   await $('launchStart').click()
   await page.waitForSelector('body.desktop.ax-stable')
   const launchAxApplied = await page.evaluate(() => window.applied)
@@ -1347,7 +1718,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.equal(await dockHeight(), reserved)
   assert.equal(clampY(await dockHeight()), startY)
   await $('allow').click()
-  assert.deepEqual(await page.evaluate(() => window.reviewed.at(-1)), { id: 41, accept: true })
+  assert.deepEqual(await page.evaluate(() => window.reviewed.at(-1)), { id: 41, accept: true, verifyInput: false })
   await emit('state', { phase: 'thinking', text: '正在核对目标…', checkingTarget: true })
   assert.equal(await dockHeight(), reserved)
   await emit('state', { phase: 'running', text: '点击 (340, 225)' })
@@ -1363,12 +1734,29 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.equal(await page.evaluate(() => window.reviewed.length), 1)
   await $('prompt').focus()
   await page.keyboard.press('Enter')
-  assert.deepEqual(await page.evaluate(() => window.reviewed.at(-1)), { id: 42, accept: true })
+  assert.deepEqual(await page.evaluate(() => window.reviewed.at(-1)), { id: 42, accept: true, verifyInput: false })
   assert.equal(await dockHeight(), reserved)
 
+  // Windows text verification is explicit and belongs to one approval only.
+  await emit('state', { phase: 'review', id: 43, text: '输入文字', verifyInputAvailable: true })
+  assert(await $('verifyInputOption').isVisible())
+  assert.equal(await $('verifyInput').isChecked(), false)
+  await $('verifyInput').check()
+  await $('allow').click()
+  assert.deepEqual(await page.evaluate(() => window.reviewed.at(-1)), { id: 43, accept: true, verifyInput: true })
+  await emit('state', { phase: 'review', id: 44, text: '输入文字', verifyInputAvailable: true })
+  assert.equal(await $('verifyInput').isChecked(), false)
+
   // Settings scope/model/region changes revoke AX opt-in so consent is never inherited; streaming AX keeps incremental/continuous while disabling prelocate.
+  await page.evaluate(() => { window.macPermissions = { accessibility: false, screen: true } })
   await $('config').click()
   assert(await $('localAx').isVisible())
+  assert.match(await $('localAxNote').innerText(), /Accessibility permission|辅助功能权限/)
+  await page.evaluate(() => {
+    window.macPermissions = { accessibility: true, screen: true }
+    window.dispatchEvent(new Event('focus'))
+  })
+  assert.doesNotMatch(await $('localAxNote').innerText(), /Accessibility permission|辅助功能权限/)
   assert.equal(await $('localAx').isChecked(), false)
   assert(await $('axTree').isVisible())
   assert.equal(await $('axTree').isChecked(), true)
@@ -1641,7 +2029,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   // Gemini Live UI: off by default, explicit disclosure, separate voice & screen share controls.
   await $('config').click()
   assert(await $('liveBox').isVisible())
-  await $('liveBox').locator('summary').click()
+  await $('liveBox').locator(':scope > summary').click()
   const disclosure = await $('liveDisclosure').textContent()
   assert.match(disclosure, /Google Gemini/i)
   assert.match(disclosure, /16\s*kHz/i)
@@ -1659,7 +2047,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await $('apply').click()
   await page.waitForSelector('body.desktop')
   await $('config').click()
-  await $('liveBox').locator('summary').click()
+  await $('liveBox').locator(':scope > summary').click()
   assert.equal(await $('liveScreenToggle').isDisabled(), true)
   // Switch to vision mode -> cloud Live screen share is now allowed separately.
   await emit('displays', displays)
@@ -1667,7 +2055,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await $('mode').selectOption('deepseek')
   await $('apply').click()
   await $('config').click()
-  await $('liveBox').locator('summary').click()
+  await $('liveBox').locator(':scope > summary').click()
   assert.match(await $('liveDisclosure').innerText(), /Side/)
   assert.doesNotMatch(await $('liveDisclosure').innerText(), /主屏|primary screen/i)
   await emit('displays', [displays[0]])
@@ -1684,13 +2072,241 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await emit('liveAudioStop', { reason: 'barge_in' })
   await emit('liveAudioChunk', { sessionId: 'live-ui-1', turnId: 't1', sampleRate: 24000, data: 'AAAA' })
   await emit('liveAudioChunk', { sessionId: 'live-ui-old', turnId: 't0', sampleRate: 24000, data: 'AAAA' })
+  // Paused-state UI in floating bar: interrupted while speaking, redacted detail, transcript guard, uncertain warning, unclear intent choices.
+  await $('closeSettings').click()
+  await emit('liveState', {
+    provider: 'gemini',
+    state: 'ready',
+    ready: true,
+    sessionId: 'live-ui-1',
+    turnId: 't2',
+    screenSharing: true,
+    speaking: false,
+    micActive: true,
+    paused: {
+      active: true,
+      reason: 'barge_in',
+      wasSpeaking: true,
+      goal: 'Choose Completed token=sk-secretvalue1234',
+      pendingAction: 'Click Completed',
+      uncertain: false,
+      unclearIntent: false,
+    },
+  })
+  assert(await $('feedback').isVisible())
+  assert(await $('livePaused').isVisible())
+  assert.equal(await $('feedback').getAttribute('data-live-paused'), 'true')
+  assert.equal(await $('panelLive').getAttribute('data-paused'), 'true')
+  assert(await $('livePausedBadge').isVisible())
+  assert.match(await $('livePausedBadge').innerText(), lang === 'en' ? /interrupted while speaking/i : /播报已打断/)
+  const pausedDetailText = await $('livePausedDetail').innerText()
+  assert.match(pausedDetailText, /Choose Completed/)
+  assert.match(pausedDetailText, /\[redacted\]/)
+  assert.doesNotMatch(pausedDetailText, /sk-secretvalue1234/)
+  assert(await $('livePausedWarning').isHidden())
+  assert(await $('livePausedChoiceHint').isHidden())
+  assert.equal(await $('feedback').evaluate((el) => el.scrollWidth <= el.clientWidth), true)
+  // Late liveTranscript must NOT overwrite the active paused banner.
+  await emit('liveTranscript', { provider: 'gemini', role: 'model', text: 'Late transcript chunk' })
+  assert(await $('livePaused').isVisible())
+  assert.equal(await $('livePausedDetail').innerText(), pausedDetailText)
+  assert.doesNotMatch(await $('status').innerText(), /Late transcript chunk/)
+  // Uncertain effect warning when paused.uncertain is true.
+  await emit('liveState', {
+    provider: 'gemini',
+    state: 'ready',
+    ready: true,
+    sessionId: 'live-ui-1',
+    turnId: 't2',
+    screenSharing: true,
+    speaking: false,
+    micActive: true,
+    paused: {
+      active: true,
+      reason: 'interrupted_in_flight',
+      wasSpeaking: false,
+      goal: 'Choose Completed',
+      pendingAction: 'Click Completed',
+      uncertain: true,
+      unclearIntent: false,
+    },
+  })
+  assert(await $('livePausedWarning').isVisible())
+  assert(await $('liveContinue').isDisabled())
+  assert(await $('liveRevise').isDisabled())
+  assert.match(await $('livePausedWarning').innerText(), lang === 'en' ? /already taken effect/i : /部分生效/)
+  // Unclear intent shows explicit choice prompt, Enter does NOT auto-resume, buttons dispatch without toggling mic/screen/provider.
+  await emit('liveState', {
+    provider: 'gemini',
+    state: 'ready',
+    ready: true,
+    sessionId: 'live-ui-1',
+    turnId: 't2',
+    screenSharing: true,
+    speaking: false,
+    micActive: true,
+    paused: {
+      active: true,
+      reason: 'unclear_intent',
+      wasSpeaking: false,
+      goal: 'Choose Completed',
+      pendingAction: 'Click Completed',
+      uncertain: false,
+      unclearIntent: true,
+    },
+  })
+  assert(await $('livePausedChoiceHint').isVisible())
+  assert.equal(await $('livePaused').getAttribute('data-unclear'), 'true')
+  assert(await $('liveContinue').isVisible())
+  assert(await $('liveRevise').isVisible())
+  assert(await $('liveStopPaused').isVisible())
+  const beforeChoice = await page.evaluate(() => ({
+    micOpens: window.micOpens?.length ?? 0,
+    liveShares: window.liveShares?.length ?? 0,
+    liveStarts: window.liveStarts?.length ?? 0,
+  }))
+  const choices = () => page.evaluate(() => window.liveChoices || [])
+  const otherSubmissions = () => page.evaluate(() => window.calls.filter((op) => ['resume', 'submit', 'liveSubmit'].includes(op)))
+  const baseline = await otherSubmissions()
+  const prefix = lang === 'en' ? 'Revise: ' : '改口：'
+  const pauseTurn = (provider, sessionId, turnId) => emit('liveState', {
+    provider, sessionId, turnId, state: 'ready', ready: true, screenSharing: true, speaking: false, micActive: true,
+    paused: { active: true, goal: 'Choose Completed', pendingAction: 'click' },
+  })
+  await $('prompt').fill('')
+  await $('prompt').focus()
+  await $('prompt').press('Enter')
+  assert.deepEqual(await choices(), [])
+
+  // A revision reaches only this Live turn. Neither the raw pause nor
+  // a translated control prefix may become part of the request.
+  await $('liveRevise').click()
+  assert.equal(await $('prompt').inputValue(), prefix)
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'prompt')
+  assert(await $('submit').isDisabled())
+  await $('prompt').fill(prefix + '  Choose Active  ')
+  await $('prompt').press('Enter')
+  await $('livePaused').waitFor({ state: 'hidden' })
+  assert.deepEqual(await choices(), [
+    { op: 'liveContinue', data: { sessionId: 'live-ui-1', turnId: 't2', revision: 'Choose Active' } },
+  ])
+  assert.equal(await $('prompt').inputValue(), '')
+  assert.equal(await $('livePausedDetail').textContent(), '')
+  assert.equal(await $('livePausedDetail').getAttribute('title'), '')
+
+  // Late turn changes retire the editor and its pending draft.
+  await pauseTurn('gemini', 'live-ui-1', 't3')
+  await $('liveRevise').click()
+  await $('prompt').fill(prefix + 'Click Save')
+  await pauseTurn('gemini', 'live-ui-1', 't4')
+  assert.equal(await $('prompt').inputValue(), '')
+  await $('prompt').press('Enter')
+  assert.equal((await choices()).length, 1)
+  await $('liveContinue').click()
+  await $('livePaused').waitFor({ state: 'hidden' })
+  assert.deepEqual((await choices()).at(-1), {
+    op: 'liveContinue', data: { sessionId: 'live-ui-1', turnId: 't4' },
+  })
+  await pauseTurn('gemini', 'live-ui-1', 't5')
+  await $('liveRevise').click()
+  await $('prompt').fill(prefix + 'Click Cancel')
+  await $('liveStopPaused').click()
+  await $('livePaused').waitFor({ state: 'hidden' })
+  assert.deepEqual((await choices()).at(-1), {
+    op: 'liveDismissPaused', data: { sessionId: 'live-ui-1', turnId: 't5' },
+  })
+  assert.equal(await $('prompt').inputValue(), '')
+  assert.equal((await choices()).length, 3)
+  assert.deepEqual(await otherSubmissions(), baseline)
+  const afterChoice = await page.evaluate(() => ({
+    micOpens: window.micOpens?.length ?? 0,
+    liveShares: window.liveShares?.length ?? 0,
+    liveStarts: window.liveStarts?.length ?? 0,
+  }))
+  assert.deepEqual(afterChoice, {
+    micOpens: beforeChoice.micOpens,
+    liveShares: beforeChoice.liveShares,
+    liveStarts: beforeChoice.liveStarts,
+  })
+  await $('config').click()
+  await $('liveBox').locator(':scope > summary').click()
   // Stop live voice resets status & hides panel badge.
   await $('liveVoiceToggle').click()
   await page.waitForFunction(() => (window.liveStops ?? 0) >= 1)
   assert.equal(await $('liveScreenToggle').isChecked(), false)
   assert.equal(await $('liveScreenToggle').isDisabled(), true)
   assert.equal(await $('panelLive').isHidden(), true)
+
+  // Switch live engine to OpenAI Realtime: shows 24 kHz OpenAI disclosure, voice picker, key readiness, and starts/stops cleanly.
+  await $('liveProvider').selectOption('openai')
+  assert(await $('liveVoiceRow').isVisible())
+  assert.equal(await $('liveKeyStatus').getAttribute('data-ready'), 'yes')
+  const openaiDisclosure = await $('liveDisclosure').textContent()
+  assert.match(openaiDisclosure, /OpenAI/i)
+  assert.match(openaiDisclosure, /24\s*kHz/i)
+  assert.match(openaiDisclosure, lang === 'en' ? /charges|fee/i : /费用/)
+  assert.match(openaiDisclosure, lang === 'en' ? /official OpenAI/i : /官方 OpenAI/)
+  await $('liveVoice').selectOption('marin')
+  await $('liveVoiceToggle').click()
+  await page.waitForFunction(() => (window.liveStarts?.length ?? 0) === 2)
+  assert.deepEqual(
+    await page.evaluate(() => window.liveStarts[1]),
+    { provider: 'openai', consent: true, voice: 'marin' },
+  )
+  assert.equal(await $('liveScreenToggle').isDisabled(), false)
+  assert.equal(await $('liveScreenToggle').isChecked(), false)
+  // Automatic interrupts request the renderer's position before stopping playback.
+  const playback = { sessionId: 'rt-ui-1', turnId: 't1', itemId: 'audio-1' }
+  await emit('liveAudioChunk', { ...playback, sampleRate: 24000, data: 'A'.repeat(64000) })
+  await emit('request', { id: 161, op: 'stopLiveAudio', value: playback })
+  const reply = await page.evaluate(() => window.lastReply)
+  assert.equal(reply.id, 161)
+  assert(Number.isInteger(reply.value) && reply.value >= 0 && reply.value <= 1000)
+  await $('closeSettings').click()
+  await pauseTurn('openai', 'rt-ui-1', 't2')
+  await $('liveRevise').click()
+  await $('prompt').fill('Click Save')
+  await $('submit').click()
+  await $('livePaused').waitFor({ state: 'hidden' })
+  assert.deepEqual((await choices()).at(-1), {
+    op: 'liveContinue', data: { sessionId: 'rt-ui-1', turnId: 't2', revision: 'Click Save' },
+  })
+  assert.deepEqual(await otherSubmissions(), baseline)
+  await $('config').click()
+  await $('liveBox').locator(':scope > summary').click()
+  // Switching engine while active MUST immediately stop the running session to prevent dual capture.
+  const stopsBeforeSwitch = await page.evaluate(() => window.liveStops ?? 0)
+  await $('liveProvider').selectOption('gemini')
+  await page.waitForFunction((n) => (window.liveStops ?? 0) > n, stopsBeforeSwitch)
+  assert(await $('liveVoiceRow').isHidden())
+  assert.equal(await $('panelLive').isHidden(), true)
   assert.equal(await $('settings').evaluate((el) => el.scrollWidth <= el.clientWidth), true)
+
+  // A microphone-only Qwen session cannot consume typed Live instructions.
+  await page.goto(url + '&qwen-mic')
+  await page.waitForSelector('body[data-ready=yes]')
+  await openPractice(page)
+  await emit('liveState', {
+    provider: 'qwen', inputMode: 'microphone', sessionId: 'qwen-1', turnId: 't1',
+    state: 'ready', ready: true, screenSharing: true, micActive: true,
+    paused: { active: true, goal: 'Click Save' },
+  })
+  assert(await $('liveContinue').isHidden())
+  assert(await $('liveRevise').isHidden())
+  assert(await $('liveStopPaused').isVisible())
+  assert.match(await $('livePausedChoiceHint').innerText(), lang === 'en' ? /by voice/i : /请说/)
+  assert.deepEqual(await choices(), [])
+
+  // Without an explicit official OpenAI API key, OpenAI Realtime toggle stays disabled with clear notice.
+  await page.goto(url + '&no-openai-realtime')
+  await page.waitForSelector('body[data-ready=yes]')
+  await openPractice(page)
+  await $('config').click()
+  await $('liveBox').locator(':scope > summary').click()
+  await $('liveProvider').selectOption('openai')
+  assert.equal(await $('liveKeyStatus').getAttribute('data-ready'), 'no')
+  assert.equal(await $('liveVoiceToggle').isDisabled(), true)
+  assert.match(await $('liveNote').innerText(), lang === 'en' ? /official OpenAI/i : /官方 OpenAI/)
 
   // Launch local model entry, tray preferences, shortcut conflict notice,
   // live control-bar policy & audio indicators, and reliable in-panel PTT.
@@ -1804,10 +2420,25 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.match(await $('codexMirrorOption').innerText(), lang === 'en' ? /IP address/ : /IP 地址/)
   await page.evaluate(() => {
     window.mockCodexStatus = window.readyCodexStatus
+    window.mockCodexStatus.models = [
+      { id: 'gpt-6.2-sol', isDefault: true, supportsImage: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'low' },
+      { id: 'gpt-5.5', supportsImage: true, efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
+      { id: 'text-only', supportsImage: false },
+    ]
+    window.mockCodexStatus.defaultModel = 'gpt-6.2-sol'
     delete window.mockCodexPrepareOutcome
   })
   await $('codexMirrorRetry').click()
   await $('codexReuseBox').waitFor()
+  const options = (id) => $(id).evaluate((list) => Array.from(list.options, (o) => o.value))
+  assert.deepEqual(await options('codexModels'), ['gpt-6.2-sol', 'gpt-5.5'])
+  assert.deepEqual(await options('codexEffort'), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+  await $('codexEffort').selectOption('max')
+  await $('modelId').fill('gpt-5.5')
+  assert.equal(await $('codexEffort').inputValue(), 'medium')
+  assert(!(await options('codexEffort')).includes('max'))
+  await $('modelId').fill('')
+  assert.equal(await $('codexEffort').inputValue(), 'max')
   assert.deepEqual(await page.evaluate(() => window.codexSources.slice(-2)), ['direct', 'mirrors'])
   await respondToLogin('codexRelogin', false)
   assert.equal(await loginCount(), 2)
@@ -1815,6 +2446,19 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.match(await $('codexStatusText').innerText(), lang === 'en' ? /cancelled/ : /已取消/)
   assert(await $('codexReuseConfirm').isVisible())
   assert(await $('saveConnection').isDisabled())
+  await $('codexReuseConfirm').click()
+  await $('testConnection').click()
+  await page.waitForFunction(() => window.testedConnections?.at(-1)?.effort === 'max')
+  await $('provider').selectOption('proxy')
+  assert(await $('codexEffort').isHidden())
+  await $('baseUrl').fill('http://127.0.0.2:8080/v1')
+  await $('modelId').fill('example-model')
+  const validForm = () => $('providerForm').evaluate((form) => form.checkValidity())
+  assert(!(await validForm()))
+  await $('apiProtocol').selectOption('chat')
+  assert(await validForm())
+  await $('baseUrl').fill('https://127.0.0.2.example.org/v1')
+  assert(!(await validForm()))
   await $('provider').selectOption('ollama')
   assert(await $('residentBox').isVisible())
   await $('residentBox').locator('summary').click()
@@ -1967,6 +2611,137 @@ export async function checkIncrementalUI(browser, origin, lang) {
   )
   await page.evaluate(() => localStorage.removeItem('voiceInputMode'))
 
+  // Saved workflows UI: preview-before-save with {{param}} & sensitive warning, voice param prompt, disambiguation, and import guard.
+  await emit('configured', { ...config, desktop: false, mode: 'local', guide: false })
+  await page.evaluate(() => {
+    window.mockWorkflows = []
+    window.workflowRuns = []
+    window.workflowDisambigs = []
+    window.mockWorkflowDraft = {
+      excludedSensitiveCount: 1,
+      warnings: ['已自动排除 1 个涉及密码、凭据或受保护区域的敏感步骤。'],
+      workflow: {
+        version: 1,
+        id: 'wf-report',
+        name: '发日报',
+        scope: 'desktop',
+        params: [{ name: '内容', label: '内容', defaultValue: '', required: true }],
+        steps: [
+          { name: 'click', target: '消息框', role: 'textbox', context: '聊天窗口', relativePos: { x: 400, y: 880 } },
+          { name: 'type', target: '消息框', text: '{{内容}}', expectedEffect: '填入日报' },
+        ],
+      },
+    }
+  })
+  await emit('state', { phase: 'done', text: '已完成', canSaveWorkflow: true })
+  assert(await $('saveWorkflowBtn').isVisible())
+  await $('saveWorkflowBtn').click()
+  assert(await $('workflowsPanel').isVisible())
+  assert(await $('wfEditorView').isVisible())
+  assert.match(await $('wfEditorWarning').innerText(), /已自动排除 1 个/)
+  assert.equal(await $('wfName').inputValue(), '发日报')
+  await $('wfSaveEdit').click()
+  await page.waitForSelector('.wfCard[data-workflow-id="wf-report"]')
+  assert.match(await $('wfList').innerText(), /\{\{内容\}\}/)
+
+  // Missing param prompt triggered from voice command preserves voice: true on submit.
+  await emit('workflowParamsNeeded', {
+    workflow: { id: 'wf-report', name: '发日报' },
+    missing: [{ name: '内容', label: '内容' }],
+    providedParams: {},
+    voice: true,
+    source: 'voice',
+  })
+  assert(await $('wfParamView').isVisible())
+  await page.locator('#wfParamFields input[data-wf-param="内容"]').fill('今日进展顺利')
+  await $('wfParamSubmit').click()
+  await page.waitForFunction(() => window.workflowRuns.length === 1)
+  const runReq = await page.evaluate(() => window.workflowRuns[0])
+  assert.equal(runReq.id, 'wf-report')
+  assert.equal(runReq.voice, true)
+  assert.equal(runReq.fromPending, true)
+  assert.equal(runReq.params['内容'], '今日进展顺利')
+
+  // Disambiguation UI renders same-name candidates and sends selected candidateId.
+  await emit('state', {
+    phase: 'paused',
+    text: '找到 2 个同名控件，请先选择目标。',
+    workflowPause: {
+      reason: 'ambiguous_target',
+      candidates: [
+        { id: 'c1', name: '保存', role: 'button', context: 'Profile' },
+        { id: 'c2', name: '保存', role: 'button', context: 'Billing' },
+      ],
+    },
+  })
+  assert(await $('wfDisambig').isVisible())
+  assert(await $('resume').isHidden())
+  await page.locator('#wfDisambigList button[data-candidate-id="c2"]').click()
+  assert.deepEqual(await page.evaluate(() => window.workflowDisambigs), [{ candidateId: 'c2' }])
+
+  // Import JSON rejects prototype pollution payloads cleanly in UI.
+  await $('workflowsBtn').click()
+  await $('wfImportToggle').click()
+  await $('wfJsonArea').fill('{"__proto__":{"polluted":true}}')
+  await $('wfJsonImportSubmit').click()
+  assert(await $('wfError').isVisible())
+  await $('closeWorkflows').click()
+  // Local numbering uses the configurable shortcut and keeps AX panel bounds stable during review.
+  await emit('configured', { ...config, desktop: true, mode: 'local', localAx: false, axTree: false, guide: false })
+  await $('config').click()
+  assert(await $('localAxBox').isVisible())
+  assert.equal(await $('localAx').isChecked(), false)
+  if (!(await $('advanced').evaluate((node) => node.open))) {
+    await $('advanced').locator('summary').click()
+  }
+  assert(await $('shortcutRowControlNumbers').isHidden())
+  await emit('shortcutsUpdated', {
+    shortcuts: { controlNumbersSupported: true, registered: { controlNumbers: 'CommandOrControl+Shift+G' } },
+  })
+  assert(await $('shortcutRowControlNumbers').isVisible())
+  assert.match(await $('recordControlNumbers').innerText(), /G/)
+  await emit('shortcutsUpdated', { shortcuts: { controlNumbersSupported: false } })
+  await $('localAx').check()
+  await $('apply').click()
+  assert.equal(await page.evaluate(() => window.applied?.localAx), true)
+  assert.equal(await page.evaluate(() => window.applied?.axTree), false)
+  assert.match(await $('scope').innerText(), lang === 'en' ? /Local AX/ : /本地 AX/)
+
+  await page.waitForSelector('body.desktop.ax-stable')
+  const localDock = await dockHeight()
+  await emit('state', { phase: 'review', id: 73, text: '#1 Save', review: longText })
+  assert.equal(await dockHeight(), localDock)
+  await emit('state', { phase: 'idle' })
+
+  // Verify overlay control-number badges, disambiguation rings, and immediate clear in a real page.
+  const overlayPage = await browser.newPage({ viewport: { width: 1000, height: 800 } })
+  overlayPage.on('pageerror', (error) => errors.push(error.message))
+  await overlayPage.goto(origin + '/ui/overlay.html')
+  const overlayChecks = await overlayPage.evaluate(async () => {
+    const { applyOverlayAction } = await import('/ui/overlay.mjs')
+    const ink = document.getElementById('ink')
+    const vp = document.getElementById('vpointer')
+    const layer = document.getElementById('control-numbers')
+    applyOverlayAction(ink, vp, {
+      name: 'controlNumbers',
+      mode: 'disambiguate',
+      items: [
+        { number: 1, id: 'c1', x: 200, y: 200, width: 100, height: 40, badgeX: 150, badgeY: 180 },
+        { number: 2, id: 'c2', x: 640, y: 420, width: 100, height: 40, badgeX: 590, badgeY: 400 },
+      ],
+    }, { numbersLayer: layer })
+    const duringDisambig = {
+      badges: [...layer.querySelectorAll('.control-number-badge')].map((el) => el.textContent),
+      rings: layer.querySelectorAll('.control-number-ring').length,
+      mode: layer.dataset.mode,
+    }
+    applyOverlayAction(ink, vp, { name: 'clearControlNumbers' }, { numbersLayer: layer })
+    const afterClear = layer.children.length
+    return { duringDisambig, afterClear }
+  })
+  assert.deepEqual(overlayChecks.duringDisambig, { badges: ['1', '2'], rings: 2, mode: 'disambiguate' })
+  assert.equal(overlayChecks.afterClear, 0)
+  await overlayPage.close()
   // Custom shortcuts recording, forbidden-key & conflict interception, reset, Global PTT bar pill,
   // missing voice pack non-blocking text input, and Wayland degradation notice (both en & zh).
   await $('config').click()
@@ -2155,6 +2930,111 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert(await $('panelAudioState').isVisible())
   await $('mic').click()
   await page.waitForSelector('#mic[aria-pressed="false"]')
+
+  // Guided walkthrough UI states and controls (Guide-only mode).
+  await emit('configured', {
+    ...config,
+    desktop: true,
+    mode: 'vision',
+    modelSlot: 'deepseek',
+    guide: true,
+    askPolicy: 'always',
+    region: { width: 640, height: 480 },
+  })
+  await emit('state', {
+    phase: 'running',
+    text: lang === 'en' ? 'Click Settings to open the settings panel.' : '请点击右上角的「设置」按钮',
+    walkthrough: {
+      active: true,
+      status: 'guiding',
+      stepNumber: 1,
+      stepKey: 'open-settings',
+      paused: false,
+      generationId: 1,
+    },
+  })
+  assert(await $('feedback').isVisible())
+  assert.equal(await $('feedback').getAttribute('data-walkthrough'), 'guiding')
+  assert.match(await $('status').innerText(), lang === 'en' ? /^Step 1\s+·\s+Click Settings/ : /^第 1 步\s+·\s+请点击右上角的「设置」按钮/)
+  assert.doesNotMatch(await $('status').innerText(), /caption|字幕/i)
+  assert(await $('walkthroughMeta').isVisible())
+  assert.equal(
+    await $('walkthroughMeta').innerText(),
+    lang === 'en' ? 'Your turn — waiting for visible change' : '请你操作 — 等待界面变化确认',
+  )
+  assert(await $('pause').isVisible())
+  assert(await $('stop').isVisible())
+  assert(await $('resume').isHidden())
+  // Simulate an occupied global shortcut. Esc must still reach main from the panel.
+  await emit('state', {
+    phase: 'running',
+    text: 'Settings',
+    walkthrough: { active: true, status: 'guiding', escapeUnavailable: true },
+  })
+  assert.match(await $('walkthroughMeta').innerText(), /Esc/)
+  await page.evaluate(() => { window.calls.length = 0 })
+  await page.keyboard.press('Escape')
+  assert.deepEqual(await page.evaluate(() => window.calls.filter((op) => op !== 'layout')), ['escape'])
+  await page.evaluate(() => {
+    window.calls.length = 0
+  })
+  await $('pause').click()
+  assert.deepEqual(
+    await page.evaluate(() => window.calls.filter((op) => op !== 'layout')),
+    ['pause'],
+  )
+
+  await emit('state', {
+    phase: 'paused',
+    text: lang === 'en' ? 'Guided walkthrough paused. Click Resume guide when ready.' : '引导教学已暂停，准备好后可继续',
+    walkthrough: {
+      active: true,
+      status: 'paused',
+      stepNumber: 1,
+      paused: true,
+      reason: 'wrong_panel',
+      generationId: 2,
+    },
+  })
+  assert.equal(await $('feedback').getAttribute('data-walkthrough'), 'paused')
+  assert(await $('pause').isHidden())
+  assert(await $('resume').isVisible())
+  assert.equal(await $('resumeLabel').innerText(), lang === 'en' ? 'Resume guide' : '继续引导')
+  assert(await $('stop').isVisible())
+  await page.evaluate(() => {
+    window.calls.length = 0
+  })
+  await $('resume').click()
+  assert.deepEqual(
+    await page.evaluate(() => window.calls.filter((op) => op !== 'layout')),
+    ['resume'],
+  )
+
+  await page.evaluate(() => {
+    window.calls.length = 0
+  })
+  await $('stop').click()
+  assert.deepEqual(
+    await page.evaluate(() => window.calls.filter((op) => op !== 'layout')),
+    ['stop'],
+  )
+
+  await emit('state', {
+    phase: 'done',
+    text: lang === 'en' ? 'Captions are already turned on.' : '字幕已经开启，无需再操作。',
+    walkthrough: {
+      active: false,
+      status: 'complete',
+      paused: false,
+      alreadyComplete: true,
+      generationId: 3,
+    },
+  })
+  assert.equal(await $('feedback').getAttribute('data-walkthrough'), 'complete')
+  assert(await $('walkthroughMeta').isHidden())
+  assert(await $('pause').isHidden())
+  assert(await $('resume').isHidden())
+  assert(await $('stop').isHidden())
 
   // Keyless real-desktop trial & dry-run rehearsal (bilingual, zero network requests).
   const trialNetworkRequests = []
@@ -2393,6 +3273,105 @@ export async function checkIncrementalUI(browser, origin, lang) {
     })
     await $('trialEnd').click()
     await $('welcome').waitFor({ state: 'visible' })
+
+    // 9. Applying a non-trial desktop configuration (e.g. via Settings) while on Keyless Trial
+    // must exit trial mode, dismiss #launch, expose #dock, and reserve non-zero AX dock height.
+    assert.equal(await page.evaluate(() => window.openKeylessTrial()), true)
+    await $('launchTrial').waitFor({ state: 'visible' })
+    await emit('configured', {
+      desktop: true,
+      mode: 'vision',
+      modelSlot: 'deepseek',
+      dryRun: false,
+      guide: false,
+      axTree: true,
+      speed: 'fast',
+    })
+    assert(await $('launchTrial').isHidden())
+    assert(await $('launch').isHidden())
+    assert.equal(await page.evaluate(() => document.body.classList.contains('starting')), false)
+    assert.equal(await page.evaluate(() => document.body.classList.contains('trial-floating')), false)
+    assert.equal(await page.evaluate(() => document.body.classList.contains('ax-stable')), true)
+    assert(await $('panelWorkflows').isVisible())
+
+    // 10. Entering Desktop Local AX directly from Launch (.starting active) must reserve real
+    // non-zero dock and feedback heights (never 0px) and keep messageReview buttons unclipped.
+    await emit('configured', { desktop: false, mode: 'local', dryRun: false, guide: false, speed: 'normal' })
+    await page.evaluate(() => {
+      document.body.classList.add('starting')
+      document.getElementById('launch').hidden = false
+    })
+    await emit('configured', {
+      desktop: true,
+      mode: 'local',
+      dryRun: false,
+      guide: false,
+      localAx: true,
+      askPolicy: 'always',
+      speed: 'normal',
+    })
+    const axReserveMetrics = await page.evaluate(() => ({
+      starting: document.body.classList.contains('starting'),
+      axStable: document.body.classList.contains('ax-stable'),
+      launchHidden: document.getElementById('launch').hidden,
+      dockMinH: parseFloat(document.getElementById('dock').style.minHeight) || 0,
+      fbMaxH: parseFloat(document.getElementById('feedback').style.maxHeight) || 0,
+    }))
+    assert.equal(axReserveMetrics.starting, false)
+    assert.equal(axReserveMetrics.axStable, true)
+    assert.equal(axReserveMetrics.launchHidden, true)
+    assert(axReserveMetrics.dockMinH >= 180, 'expected non-zero reserved AX dock height, got ' + axReserveMetrics.dockMinH)
+    assert(axReserveMetrics.fbMaxH >= 110, 'expected non-zero reserved AX feedback maxHeight, got ' + axReserveMetrics.fbMaxH)
+    await emit('state', {
+      id: 901,
+      phase: 'review',
+      text: '确认发送消息',
+      messageReview: { recipient: 'Alice', text: 'Dinner at 7?' },
+    })
+    const reviewClip = await page.evaluate(() => {
+      const fb = document.getElementById('feedback')
+      const fbRect = fb.getBoundingClientRect()
+      const allowRect = document.getElementById('allow').getBoundingClientRect()
+      return {
+        fbH: fbRect.height,
+        scrollH: fb.scrollHeight,
+        allowClipped: allowRect.bottom > fbRect.bottom + 1,
+      }
+    })
+    assert.equal(reviewClip.allowClipped, false, 'Confirm button must stay unclipped in AX review card')
+    assert(reviewClip.fbH >= 110, 'review feedback card must not be collapsed, got ' + reviewClip.fbH)
+    await emit('state', { phase: 'idle' })
+
+    // 11. Running a workflow from #workflowsPanel in Desktop Local AX mode must close the panel
+    // and await layout settlement BEFORE invoking workflowRun (preventing localAx scope_changed).
+    await page.evaluate(() => {
+      window.mockWorkflows = [
+        {
+          id: 'wf-desktop-click',
+          name: 'Click Save Draft',
+          scope: 'desktop',
+          params: [],
+          steps: [{ name: 'click', target: 'Save Draft', role: 'button' }],
+        },
+      ]
+      window.workflowRuns = []
+      window.calls = []
+    })
+    await $('panelWorkflows').click()
+    await $('workflowsPanel').waitFor({ state: 'visible' })
+    await page.evaluate(() => { window.calls = [] })
+    await page.locator('.wfCard[data-workflow-id="wf-desktop-click"] [data-wf-action="run"]').click()
+    await page.waitForFunction(() => window.workflowRuns.length === 1)
+    assert(await $('workflowsPanel').isHidden())
+    const runCallOrder = await page.evaluate(() => ({
+      layoutIdx: window.calls.indexOf('layout'),
+      runIdx: window.calls.indexOf('workflowRun'),
+    }))
+    assert(
+      runCallOrder.layoutIdx >= 0 && runCallOrder.layoutIdx < runCallOrder.runIdx,
+      'expected layout before workflowRun, got ' + JSON.stringify(runCallOrder),
+    )
+
     assert.deepEqual(trialNetworkRequests, [], 'keyless desktop trial must make zero external network requests')
   } finally {
     page.off('request', onTrialRequest)
@@ -2400,5 +3379,103 @@ export async function checkIncrementalUI(browser, origin, lang) {
 
   assert.deepEqual(errors, [])
   await page.close()
+
+  // Live Playwright check of the local Settings -> Captions fixture driven by GuidedWalkthrough.
+  const fixtureUrl = pathToFileURL(resolve('tools/fixtures/captions-walkthrough.html')).href
+  const fixturePage = await browser.newPage({ viewport: { width: 960, height: 700 } })
+  const fixtureErrors = []
+  fixturePage.on('pageerror', (error) => fixtureErrors.push(error.message))
+  try {
+    await fixturePage.goto(`${fixtureUrl}?lang=${lang}`)
+    const overlays = []
+    const states = []
+    let polls = 0
+    const engine = new GuidedWalkthrough({
+      backoffMs: [10, 15, 25],
+      maxIdlePolls: 20,
+      maxVerifyCallsPerStep: 10,
+      async observe(signal) {
+        signal.throwIfAborted()
+        const shot = await fixturePage.screenshot({ type: 'jpeg', quality: 60 })
+        signal.throwIfAborted()
+        const dom = await fixturePage.evaluate(() => window.__walkthroughFixture.getState())
+        return {
+          frame: 'data:image/jpeg;base64,' + shot.toString('base64'),
+          hash: createHash('sha256').update(shot).digest('hex'),
+          state: dom,
+        }
+      },
+      async inspect(context, obs) {
+        const s = obs.state
+        const zh = lang === 'zh'
+        if (s.captionsOn) {
+          return {
+            status: 'complete',
+            message: zh ? '字幕已开启，教学完成。' : 'Captions are now on. Walkthrough complete.',
+          }
+        }
+        if (s.view !== 'player') {
+          return {
+            status: 'paused',
+            reason: 'wrong_panel',
+            message: zh ? '当前在帮助面板，请返回播放器后继续。' : 'On Help panel. Return to Player and resume.',
+          }
+        }
+        if (!s.settingsOpen) {
+          return {
+            status: 'step',
+            stepNumber: 1,
+            stepKey: 'open-settings',
+            instruction: zh ? '请点击「设置」按钮' : 'Click Settings',
+            expectedVisibleState: zh ? '设置面板已展开' : 'Settings panel is visible',
+            highlight: { name: 'mark', ...s.settingsRect, shape: 'box', color: 'blue', label: zh ? '设置' : 'Settings' },
+          }
+        }
+        return {
+          status: 'step',
+          stepNumber: 2,
+          ...(context.currentStep?.stepKey === 'open-settings' && {
+            verifiedStep: 'open-settings',
+            stepEvidence: 'The Settings panel is open.',
+          }),
+          stepKey: 'toggle-captions',
+          instruction: zh ? '请开启「字幕」开关' : 'Turn on Captions',
+          expectedVisibleState: zh ? '字幕开关显示已开启' : 'Captions switch is On',
+          highlight: { name: 'mark', ...s.captionsRect, shape: 'box', color: 'blue', label: zh ? '字幕' : 'Captions' },
+        }
+      },
+      overlay: (a) => overlays.push(a),
+      sleep: async () => {
+        polls++
+        if (polls === 1) await fixturePage.evaluate(() => window.__walkthroughFixture.tickAnimation())
+        if (polls === 2) await fixturePage.evaluate(() => window.__walkthroughFixture.shiftLayout(48))
+        if (polls === 3) await fixturePage.click('#settingsBtn')
+        if (polls === 4) await fixturePage.click('#captionsToggle')
+      },
+    })
+    const outcome = await engine.run({
+      goal: lang === 'zh' ? '教我怎么开启字幕，我自己来点' : 'Show me how to turn on captions. Let me do the clicking.',
+      update: (phase, text, extra) => states.push({ phase, text, ...extra }),
+    })
+    assert.equal(outcome.status, 'complete')
+    assert.equal(outcome.alreadyComplete, false)
+    assert.equal(states.some((s) => s.walkthrough?.stepKey === 'open-settings'), true)
+    assert.equal(states.some((s) => s.walkthrough?.stepKey === 'toggle-captions'), true)
+    assert.equal(overlays.at(-1)?.name, 'clear')
+
+    // Verify already-enabled initial state finishes immediately without highlights.
+    await fixturePage.goto(`${fixtureUrl}?lang=${lang}&captions=on`)
+    overlays.length = 0
+    const alreadyDone = await engine.run({
+      goal: lang === 'zh' ? '教我怎么开启字幕，我自己来点' : 'Show me how to turn on captions. Let me do the clicking.',
+      update() {},
+    })
+    assert.equal(alreadyDone.status, 'complete')
+    assert.equal(alreadyDone.alreadyComplete, true)
+    assert.equal(overlays.filter((a) => a.name === 'mark').length, 0)
+    assert.deepEqual(fixtureErrors, [])
+  } finally {
+    await fixturePage.close()
+  }
   console.log(lang, 'incremental speech consent, hints, keyless trial and canvas isolation OK')
 }

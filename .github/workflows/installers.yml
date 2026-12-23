@@ -10,6 +10,7 @@ on:
       - .github/workflows/installers.yml
       - package*.json
       - tools/build-installers.mjs
+      - tools/notarize-mac.mjs
       - tools/package-desktop.mjs
       - tools/release-manifest.mjs
       - tools/stage-app.mjs
@@ -34,6 +35,10 @@ on:
     inputs:
       with_voice:
         description: 'Bundle verified offline Mandarin/English speech pack (~134 MB)'
+        type: boolean
+        default: false
+      sign_windows:
+        description: 'Sign Windows installer via SignPath (test-signing)'
         type: boolean
         default: false
 
@@ -116,9 +121,13 @@ jobs:
   windows-build:
     name: Build Windows installer
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
     env:
       BUNDLE_VOICE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.with_voice) }}
+      SIGN_POLICY: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || (github.event_name == 'workflow_dispatch' && inputs.sign_windows && 'test-signing') || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -144,6 +153,34 @@ jobs:
           fi
           npm run package:installer -- win32-x64 "$RUNNER_TEMP/$archive" "${voice_args[@]}"
           (cd out && sha256sum -c -- *.sha256)
+      - name: Upload unsigned Windows installer
+        id: upload-unsigned
+        if: env.SIGN_POLICY != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installer-unsigned
+          path: out/*.exe
+          if-no-files-found: error
+          compression-level: 0
+      - name: Sign Windows installer with SignPath
+        if: env.SIGN_POLICY != ''
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 773a8cdb-c0fa-4b89-913d-64cae992a383
+          project-slug: open-skydive
+          signing-policy-slug: ${{ env.SIGN_POLICY }}
+          artifact-configuration-slug: windows_installer_zip
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: out-signed
+      - name: Replace installer with signed binary and refresh SHA256
+        if: env.SIGN_POLICY != ''
+        run: |
+          installer="$(basename out/Open-Skydive-*-windows-x64.exe)"
+          mv "out-signed/${installer}" "out/${installer}"
+          (cd out && sha256sum "${installer}" > "${installer}.sha256" && sha256sum -c "${installer}.sha256")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-installer
@@ -160,6 +197,7 @@ jobs:
     timeout-minutes: 15
     env:
       BUNDLE_VOICE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.with_voice) }}
+      SIGN_POLICY: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || (github.event_name == 'workflow_dispatch' && inputs.sign_windows && 'test-signing') || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -179,6 +217,14 @@ jobs:
           $installer = Get-Item out/installers/Open-Skydive-*-windows-x64.exe
           $hash = (Get-Content ($installer.FullName + '.sha256') -Raw).Split(' ')[0]
           if ((Get-FileHash $installer.FullName -Algorithm SHA256).Hash -ne $hash) { throw 'Checksum mismatch' }
+          if ($env:SIGN_POLICY) {
+            $sig = Get-AuthenticodeSignature $installer.FullName
+            Write-Host "Authenticode signature: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+            if ($env:SIGN_POLICY -eq 'release-signing' -and $sig.Status -ne 'Valid') {
+              throw "Invalid release signature: $($sig.Status)"
+            }
+            if (-not $sig.SignerCertificate) { throw 'Missing Authenticode signature' }
+          }
           $result = Start-Process $installer.FullName -ArgumentList '/S' -Wait -PassThru
           if ($result.ExitCode -ne 0) { throw "Installer exit code $($result.ExitCode)" }
           $app = Join-Path $env:LOCALAPPDATA 'Programs/Open Skydive'
@@ -201,11 +247,12 @@ jobs:
 
   mac:
     name: Build and launch on Apple silicon
+    if: github.event_name != 'push'
     runs-on: macos-15
     timeout-minutes: 25
     env:
-      BUNDLE_VOICE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.with_voice) }}
-    steps:
+      BUNDLE_VOICE: ${{ github.event_name == 'workflow_dispatch' && inputs.with_voice }}
+    steps: &mac-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -217,9 +264,9 @@ jobs:
       - name: Download and verify offline speech pack for release builds
         if: env.BUNDLE_VOICE == 'true'
         run: node tools/voice-install.mjs --target "$RUNNER_TEMP/voice-pack"
-      - name: Build and launch the app from the disk image
+      - name: Build a test installer
+        if: github.event_name != 'push'
         run: |
-          test "$(uname -m)" = arm64
           electron="$(node -p "require('./package.json').devDependencies.electron")"
           archive="electron-v${electron}-darwin-arm64.zip"
           curl -fLSs --retry 3 "https://github.com/electron/electron/releases/download/v${electron}/${archive}" -o "$RUNNER_TEMP/$archive"
@@ -228,6 +275,54 @@ jobs:
             voice_args=(--with-voice "$RUNNER_TEMP/voice-pack")
           fi
           npm run package:installer -- darwin-arm64 "$RUNNER_TEMP/$archive" "${voice_args[@]}"
+      - name: Import Developer ID identities into a temporary keychain
+        if: github.event_name == 'push'
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          test "v$version" = "$GITHUB_REF_NAME"
+          umask 077
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -hex 32)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          p12="$RUNNER_TEMP/developer-id.p12"
+          trap 'rm -f "$p12"' EXIT
+          printf '%s' "${P12:?}" | base64 -D > "$p12"
+          security import "$p12" -x -k "$keychain" -P "${P12_PASSWORD:?}" -f pkcs12 \
+            -T /usr/bin/codesign -T /usr/bin/pkgbuild -T /usr/bin/productsign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+      - name: Sign the app, PKG and DMG
+        if: github.event_name == 'push'
+        run: npm run package:mac:signed -- --with-voice "$RUNNER_TEMP/voice-pack"
+      - name: Authenticate with Apple
+        if: github.event_name == 'push'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          xcrun notarytool store-credentials open-skydive --keychain "$RUNNER_TEMP/signing.keychain-db" \
+            --apple-id "${APPLE_ID:?}" --team-id "${APPLE_TEAM_ID:?}" --password "${APPLE_APP_SPECIFIC_PASSWORD:?}"
+      - name: Notarize both installers, staple tickets and verify Gatekeeper
+        if: github.event_name == 'push'
+        env:
+          NOTARY_KEYCHAIN: ${{ runner.temp }}/signing.keychain-db
+        run: |
+          npm run notarize:mac
+          mv out/notarized/* out/
+      - name: Remove the temporary keychain
+        if: always() && github.event_name == 'push'
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          if [ -f "$keychain" ]; then security delete-keychain "$keychain"; fi
+      - name: Verify and launch the app from both installers
+        run: |
+          test "$(uname -m)" = arm64
           (cd out && shasum -a 256 -c -- *.sha256)
           mount="$RUNNER_TEMP/skydive-mount"
           mkdir "$mount"
@@ -235,6 +330,9 @@ jobs:
           trap 'hdiutil detach "$mount"' EXIT
           ditto "$mount/Open Skydive.app" "$RUNNER_TEMP/Open Skydive.app"
           codesign --verify --strict --deep "$RUNNER_TEMP/Open Skydive.app"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            spctl --assess --type execute --verbose=2 "$RUNNER_TEMP/Open Skydive.app"
+          fi
           if [ "$BUNDLE_VOICE" = "true" ]; then
             model="$(node --input-type=module -e "import {modelName} from './desktop/speech.mjs'; console.log(modelName)")"
             voice_dir="$RUNNER_TEMP/Open Skydive.app/Contents/Resources/voice/${model}"
@@ -248,6 +346,9 @@ jobs:
           npm run test:desktop
           npm run test:moon
           sudo installer -pkg out/*.pkg -target /
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            spctl --assess --type execute --verbose=2 "/Applications/Open Skydive.app"
+          fi
           SKYDIVE_TEST_EXECUTABLE="/Applications/Open Skydive.app/Contents/MacOS/Electron" npm run test:desktop
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -260,10 +361,20 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  mac-release:
+    name: Sign and notarize on Apple silicon
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    environment: macos-signing
+    runs-on: macos-15
+    timeout-minutes: 350
+    env:
+      BUNDLE_VOICE: 'true'
+    steps: *mac-steps
+
   release:
     name: Publish release manifest and installers
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, mac]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, mac-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

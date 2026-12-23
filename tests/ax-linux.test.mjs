@@ -1672,3 +1672,237 @@ test('Wayland read-only AX omits uiControls in operate vision turns while keepin
   assert.equal(uiControlsFor(guideTask)?.length, 1)
   assert.equal(JSON.parse(requestText(guideTask)).uiControls[0].id, 'c1')
 })
+
+test('hitTest descends through Chromium-style containers to verify the reviewed control', () => {
+  const nodes = makeTree({
+    desktop: { children: ['app'] },
+    app: {
+      role: LINUX_ROLE.APPLICATION,
+      pid: 5000,
+      parent: 'desktop',
+      children: ['win1'],
+    },
+    win1: {
+      role: LINUX_ROLE.FRAME,
+      parent: 'app',
+      children: ['rootPanel'],
+      rect: AREA,
+      states: { active: true },
+      name: 'Main',
+    },
+    rootPanel: {
+      role: LINUX_ROLE.PANEL,
+      parent: 'win1',
+      children: ['emptyHit', 'sectionPrefs', 'sectionEditor'],
+      rect: AREA,
+    },
+    // Chromium returns a childless generic panel for getAccessibleAtPoint;
+    // its parent is the first node with children leading to the control.
+    emptyHit: {
+      role: LINUX_ROLE.PANEL,
+      parent: 'rootPanel',
+      children: [],
+      rect: AREA,
+    },
+    sectionPrefs: {
+      role: LINUX_ROLE.PANEL,
+      parent: 'rootPanel',
+      name: 'Preferences',
+      rect: { x: 10, y: 10, width: 300, height: 300 },
+      children: ['savePrefs'],
+    },
+    savePrefs: {
+      role: LINUX_ROLE.PUSH_BUTTON,
+      parent: 'sectionPrefs',
+      name: 'Save',
+      rect: { x: 100, y: 100, width: 80, height: 30 },
+      children: ['labelPrefs'],
+    },
+    labelPrefs: {
+      role: LINUX_ROLE.STATIC,
+      parent: 'savePrefs',
+      name: 'Save',
+      rect: { x: 110, y: 105, width: 40, height: 20 },
+    },
+    sectionEditor: {
+      role: LINUX_ROLE.PANEL,
+      parent: 'rootPanel',
+      name: 'Editor',
+      rect: { x: 350, y: 10, width: 300, height: 300 },
+      children: ['saveEditor'],
+    },
+    saveEditor: {
+      role: LINUX_ROLE.PUSH_BUTTON,
+      parent: 'sectionEditor',
+      name: 'Save',
+      rect: { x: 400, y: 100, width: 80, height: 30 },
+      children: ['labelEditor'],
+    },
+    labelEditor: {
+      role: LINUX_ROLE.STATIC,
+      parent: 'saveEditor',
+      name: 'Save',
+      rect: { x: 410, y: 105, width: 40, height: 20 },
+    },
+  })
+  const snapshotApi = makeFakeLinuxApi({ nodes })
+  const snap = createLinuxAxReader(snapshotApi).snapshot({
+    pid: 5000,
+    area: AREA,
+  })
+  assert.equal(snap.ok, true)
+  const prefs = snap.observation.bindings[
+    snap.observation.candidates.find((c) => c.context === 'Preferences').id
+  ]
+  const editor = snap.observation.bindings[
+    snap.observation.candidates.find((c) => c.context === 'Editor').id
+  ]
+
+  const hitApi = makeFakeLinuxApi({ nodes })
+  hitApi.getAccessibleAtPoint = hitRef(hitApi, 'emptyHit')
+  const reader = createLinuxAxReader(hitApi)
+  const hitPrefs = reader.hitTest({
+    binding: prefs,
+    area: AREA,
+    point: { x: 120, y: 110 },
+  })
+  assert.equal(hitPrefs.ok, true)
+  assert.equal(hitPrefs.matched, true)
+  assert.equal(hitPrefs.bindingId, prefs.id)
+  assert.equal(hitPrefs.stats.matchedBy, 'role_name_context_rect')
+  const hitEditor = reader.hitTest({
+    binding: editor,
+    area: AREA,
+    point: { x: 420, y: 110 },
+  })
+  assert.equal(hitEditor.ok, true)
+  assert.equal(hitEditor.bindingId, editor.id)
+  assert.equal(hitApi.activeRefs, 0)
+  assert.equal(hitApi.doubleReleases, 0)
+
+  // Sensitive descendants remain fail-closed while descending.
+  nodes.get('labelPrefs').role = LINUX_ROLE.PASSWORD_TEXT
+  assert.equal(
+    reader.hitTest({ binding: prefs, area: AREA, point: { x: 120, y: 110 } })
+      .reason,
+    'sensitive_target',
+  )
+  assert.equal(hitApi.activeRefs, 0)
+  assert.equal(hitApi.doubleReleases, 0)
+  nodes.get('labelPrefs').role = LINUX_ROLE.STATIC
+
+  // Exhausting the shared budget during descent returns timeout and releases refs.
+  let now = 0
+  const slowApi = makeFakeLinuxApi({ nodes })
+  slowApi.getAccessibleAtPoint = hitRef(slowApi, 'emptyHit')
+  const origChildAt = slowApi.getChildAt
+  slowApi.getChildAt = (ref, i) => {
+    if (ref?.id === 'rootPanel') now += 20
+    return origChildAt(ref, i)
+  }
+  const slow = createLinuxAxReader(slowApi, () => now).hitTest({
+    binding: prefs,
+    area: AREA,
+    point: { x: 120, y: 110 },
+    budgetMs: 15,
+  })
+  assert.equal(slow.ok, false)
+  assert.equal(slow.reason, 'timeout')
+  assert.equal(slowApi.activeRefs, 0)
+  assert.equal(slowApi.doubleReleases, 0)
+})
+
+test('hitTest rejects overlapping controls regardless of tree depth or sibling order', () => {
+  const nodes = makeTree({
+    desktop: { children: ['app'] },
+    app: {
+      role: LINUX_ROLE.APPLICATION,
+      pid: 5000,
+      parent: 'desktop',
+      children: ['win1'],
+    },
+    win1: {
+      role: LINUX_ROLE.FRAME,
+      parent: 'app',
+      children: ['panel'],
+      rect: AREA,
+      states: { active: true },
+      name: 'Main',
+    },
+    panel: {
+      role: LINUX_ROLE.PANEL,
+      parent: 'win1',
+      children: ['save', 'cancel'],
+      rect: AREA,
+    },
+    save: {
+      role: LINUX_ROLE.PUSH_BUTTON,
+      parent: 'panel',
+      name: 'Save',
+      rect: { x: 100, y: 100, width: 80, height: 30 },
+    },
+    cancel: {
+      role: LINUX_ROLE.PUSH_BUTTON,
+      parent: 'panel',
+      name: 'Cancel',
+      rect: { x: 100, y: 100, width: 80, height: 30 },
+    },
+  })
+  const snapshotApi = makeFakeLinuxApi({ nodes })
+  const snap = createLinuxAxReader(snapshotApi).snapshot({
+    pid: 5000,
+    area: AREA,
+  })
+  assert.equal(snap.ok, true)
+  const binding =
+    snap.observation.bindings[
+      snap.observation.candidates.find((c) => c.name === 'Save').id
+    ]
+  const hitApi = makeFakeLinuxApi({ nodes })
+  hitApi.getAccessibleAtPoint = hitRef(hitApi, 'panel')
+  const reader = createLinuxAxReader(hitApi)
+  function hit(options) {
+    const result = reader.hitTest({ binding, area: AREA, point: { x: 120, y: 110 }, ...options })
+    assert.equal(hitApi.activeRefs, 0)
+    assert.equal(hitApi.doubleReleases, 0)
+    return result
+  }
+  function ambiguous(options) {
+    const result = hit(options)
+    assert.equal(result.ok, false)
+    assert.equal(result.reason, 'unverifiable_hit')
+  }
+  ambiguous()
+
+  // An extra label does not put Save above Cancel.
+  nodes.get('save').children = ['label']
+  nodes.set('label', { role: LINUX_ROLE.STATIC, parent: 'save', rect: nodes.get('save').rect })
+  ambiguous()
+  nodes.get('panel').children.reverse()
+  ambiguous()
+
+  // A nested control can also overlap a direct child after review.
+  nodes.set('group', { role: LINUX_ROLE.GROUPING, parent: 'panel', rect: AREA, children: ['save'] })
+  nodes.get('save').parent = 'group'
+  nodes.get('panel').children = ['group', 'cancel']
+  ambiguous()
+  // A failed AT-SPI read cannot establish that Save is the only target.
+  const cancel = nodes.get('cancel')
+  nodes.set('cancel', { ...cancel, role: -1 })
+  ambiguous()
+  nodes.set('cancel', { ...cancel, rect: null })
+  ambiguous()
+  nodes.set('cancel', cancel)
+  nodes.get('panel').children = ['group', null]
+  ambiguous()
+  nodes.get('panel').children = ['group', 'cancel']
+  // Masking the far edge of Cancel does not remove it from the hit point.
+  cancel.rect = { x: 110, y: 100, width: 120, height: 30 }
+  ambiguous({ maskRects: [{ x: 200, y: 100, width: 20, height: 30 }] })
+  cancel.states = { showing: false }
+  assert.equal(hit().matched, true)
+  ambiguous({ maxDepth: 2 })
+  const count = hitApi.getChildCount
+  hitApi.getChildCount = (ref) => ref.id === 'label' ? -1 : count(ref)
+  ambiguous()
+})

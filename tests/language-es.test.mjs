@@ -72,6 +72,10 @@ test('es-419 translates core UI copy, dynamic messages, and falls back without l
   assert.equal(es.t('点击 100,200'), 'Clic 100,200')
   assert.equal(es.connectionMessage('Enter a valid API key.'), 'Ingresa una clave de API válida.')
   assert.equal(es.probeMessage('key'), 'El proveedor rechazó esta clave. Pega una clave de API válida.')
+  assert.equal(
+    es.probeMessage('visionRequest', 'proxy', 'responses'),
+    'El endpoint personalizado rechazó la prueba de imagen de Responses. Revisa el ID del modelo o cambia el protocolo de API a Chat Completions e inténtalo de nuevo.',
+  )
   assert.equal(es.pick('EN', 'ZH', 'ES'), 'ES')
 })
 

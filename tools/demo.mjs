@@ -20,7 +20,7 @@ export function start(port = 4173) {
     const file = url
     if (
       !['HEAD', 'GET'].includes(req.method) ||
-      !/^\/(?:ui\/(?:index\.html|(?:style|ink|studio)\.css|(?:app|launch|desktop-trial|art|icons|language|lab|ink|live-audio|media|activity|studio|ripple|moon-art|poster-file|ptt)\.mjs)|src\/(?:actions|canvas-state|key-detect|local|openai-models|planning-turn|safety-floor|session|shortcuts|viewport|voice-test|activity|fast)\.mjs)$/.test(
+      !/^\/(?:ui\/(?:(?:index|overlay)\.html|(?:style|ink|studio)\.css|(?:app|connection-form|qwen-settings|launch|mac-start|desktop-trial|art|icons|language|lab|ink|live-audio|media|activity|studio|ripple|moon-art|poster-file|ptt|overlay)\.mjs)|src\/(?:actions|background-browser|canvas-state|key-detect|live-paused|local|openai-models|paused-questions|planning-turn|safety-floor|session|shortcuts|viewport|voice-test|activity|fast|workflows)\.mjs)$/.test(
         file,
       )
     ) {

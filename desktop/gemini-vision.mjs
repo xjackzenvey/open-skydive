@@ -3,7 +3,7 @@ import { plannerInstructions, requestText, withScreenshotCoordinates } from './v
 import { requestPlan, StreamError } from './action-stream.mjs'
 
 export const GEMINI_ORIGIN = 'https://generativelanguage.googleapis.com'
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash'
+export const DEFAULT_GEMINI_MODEL = 'gemini-helium'
 export const GEMINI_SAFETY_REASONS = new Set([
   'SAFETY',
   'RECITATION',
@@ -21,6 +21,14 @@ export function normalizeGeminiModel(value, key) {
 
 export function isGemini25Flash(model) {
   return /^gemini-2\.5-flash(?:-|$)/i.test(String(model || '').trim().replace(/^models\//i, ''))
+}
+
+export function geminiThinkingConfig(model, { minimal = false } = {}) {
+  const name = String(model || '').trim().replace(/^models\//i, '')
+  if (isGemini25Flash(name)) return minimal ? { thinkingBudget: 0 } : null
+  if (/^gemini-helium(?:-|$)/i.test(name)) return { thinkingLevel: minimal ? 'MINIMAL' : 'LOW' }
+  if (/^gemini-4-(?:hydrogen|neon|carbon)(?:-|$)/i.test(name)) return { thinkingLevel: 'LOW' }
+  return null
 }
 
 export function geminiEndpoint(model, stream = false) {
@@ -74,6 +82,7 @@ export async function planGemini(provider, task, image, signal, send = fetch) {
   const model = normalizeGeminiModel(provider.model === undefined ? DEFAULT_GEMINI_MODEL : provider.model, key)
   const { mimeType, data: imgData } = splitImage(image)
   const shortReview = Boolean(task.reviewing || task.verifyingGoal)
+  const thinkingConfig = geminiThinkingConfig(model, { minimal: shortReview })
   const body = {
     systemInstruction: {
       parts: [{ text: withScreenshotCoordinates(plannerInstructions(task), task.screenshotSize) }],
@@ -91,7 +100,7 @@ export async function planGemini(provider, task, image, signal, send = fetch) {
       temperature: 0,
       maxOutputTokens: shortReview ? 2048 : 4096,
       responseMimeType: 'application/json',
-      ...(shortReview && isGemini25Flash(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+      ...(thinkingConfig ? { thinkingConfig } : {}),
     },
   }
   const timeout = AbortSignal.timeout(45000)

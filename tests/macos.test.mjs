@@ -2,8 +2,41 @@
 // including on macOS. No test reads the real keyboard, moves a cursor or opens a window.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { openMac } from '../desktop/macos.mjs'
+import {
+  CG_CURSOR_WINDOW_LEVEL,
+  CG_DOCK_WINDOW_LEVEL,
+  openMac,
+  shouldSkipMacWindow,
+} from '../desktop/macos.mjs'
 import { keys } from '../src/actions.mjs'
+
+test('macOS reports complete Unicode code-point batches and uncertain release', async () => {
+  const { driver, api } = fixture()
+  const progress = []
+  const value = '中😀' + 'x'.repeat(23)
+  await driver.type(value, new AbortController().signal, undefined, (report) => progress.push(report))
+  assert.deepEqual(progress, [
+    { dispatched: 10, complete: false },
+    { dispatched: 20, complete: false },
+    { dispatched: 25, complete: true },
+  ])
+  const interruption = new AbortController()
+  progress.length = 0
+  await assert.rejects(driver.type(value, interruption.signal, undefined, (report) => {
+    progress.push(report)
+    interruption.abort()
+  }))
+  assert.deepEqual(progress, [{ dispatched: 10, complete: false }])
+  progress.length = 0
+  const unicode = api.unicode
+  api.unicode = (bytes, length, down) => {
+    if (!down) throw Error('release failed')
+    unicode(bytes, length, down)
+  }
+  await assert.rejects(driver.type(value, new AbortController().signal, undefined, (report) => progress.push(report)), /release failed/)
+  assert.deepEqual(progress, [{ dispatched: 0, uncertain: true }])
+  driver.close()
+})
 
 function fixture() {
   const monitor = {
@@ -285,4 +318,66 @@ test('macOS driver forwards windowBounds for the focused target and fails closed
   api.windowBounds = () => env.windowBounds
   driver.close()
   assert.equal(driver.windowBounds(target), null)
+})
+
+test('shouldSkipMacWindow skips localized Dock backdrop, cursor sprite, and system chrome without masking real occluders', () => {
+  // Trial mode: skips full-screen Dock backdrop (even localized), hardware cursor, negative-layer desktop widgets, and WindowManager.
+  assert.equal(
+    shouldSkipMacWindow({ layer: CG_DOCK_WINDOW_LEVEL, owner: '程序坞', bundleId: 'com.apple.dock', trial: true }),
+    true,
+  )
+  assert.equal(
+    shouldSkipMacWindow({ layer: CG_DOCK_WINDOW_LEVEL, owner: 'Dock', bundleId: '', trial: true }),
+    true,
+  )
+  assert.equal(
+    shouldSkipMacWindow({ layer: CG_CURSOR_WINDOW_LEVEL, owner: 'Window Server', bundleId: '', trial: true }),
+    true,
+  )
+  assert.equal(
+    shouldSkipMacWindow({ layer: -2147483601, owner: '通知中心', bundleId: 'com.apple.notificationcenterui', trial: true }),
+    true,
+  )
+  assert.equal(
+    shouldSkipMacWindow({ layer: 0, owner: 'WindowManager', bundleId: 'com.apple.WindowManager', trial: true }),
+    true,
+  )
+
+  // Trial mode: real occluding windows (normal app, floating palette, modal, menu bar, popup menu, open popover) MUST NOT be skipped.
+  for (const win of [
+    { layer: 0, owner: 'Notes', bundleId: 'com.apple.Notes' },
+    { layer: 3, owner: 'Spotlight', bundleId: 'com.apple.Spotlight' },
+    { layer: 8, owner: 'SecurityAgent', bundleId: 'com.apple.SecurityAgent' },
+    { layer: 20, owner: 'FloatingOverlay', bundleId: 'com.example.overlay' },
+    { layer: CG_CURSOR_WINDOW_LEVEL, owner: 'Overlay', bundleId: '' },
+    { layer: CG_CURSOR_WINDOW_LEVEL, owner: 'Window Server', bundleId: 'com.example.overlay' },
+    { layer: CG_DOCK_WINDOW_LEVEL, owner: 'Dock', bundleId: 'com.example.overlay' },
+    { layer: 0, owner: 'WindowManager', bundleId: 'com.example.overlay' },
+    { layer: 24, owner: 'Window Server', bundleId: '' },
+    { layer: 25, owner: '控制中心', bundleId: 'com.apple.controlcenter' },
+    { layer: 101, owner: 'Finder', bundleId: 'com.apple.finder' },
+  ]) {
+    assert.equal(shouldSkipMacWindow({ ...win, trial: true }), false, `trial should not skip ${JSON.stringify(win)}`)
+  }
+
+  // Non-trial mode with excludeSystemChrome skips localized system chrome via bundleIdentifier and English fallback.
+  for (const chrome of [
+    { layer: 0, owner: '程序坞', bundleId: 'com.apple.dock' },
+    { layer: 0, owner: '控制中心', bundleId: 'com.apple.controlcenter' },
+    { layer: 0, owner: '通知中心', bundleId: 'com.apple.notificationcenterui' },
+    { layer: 0, owner: 'Control Center', bundleId: '' },
+  ]) {
+    assert.equal(
+      shouldSkipMacWindow({ ...chrome, trial: false, excludeSystemChrome: true }),
+      true,
+      `excludeSystemChrome should skip ${JSON.stringify(chrome)}`,
+    )
+  }
+  for (const owner of ['Dock', 'Control Center', 'Notification Center', 'WindowManager']) {
+    assert.equal(shouldSkipMacWindow({ owner, bundleId: 'com.example.overlay', excludeSystemChrome: true }), false)
+  }
+  assert.equal(
+    shouldSkipMacWindow({ layer: 0, owner: 'Safari', bundleId: 'com.apple.Safari', trial: false, excludeSystemChrome: true }),
+    false,
+  )
 })

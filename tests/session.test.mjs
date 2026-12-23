@@ -1,10 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '../src/session.mjs'
+import { goalCorrection, Session } from '../src/session.mjs'
 import { createLabelObserver, riskReview } from '../desktop/dual-brain.mjs'
 import { action, actionRisk, axTarget, createAxContext, delay, isAxClick, modelAction, needsReview, observedLabel, ocrTarget, parseResult, toPoint } from '../src/actions.mjs'
 import { StalePlan } from '../src/planning-turn.mjs'
 import { planLocal } from '../src/local.mjs'
+import { createRecoveryEditor } from './helpers/recovery-editor.mjs'
+
+test('explicit revision prefixes in all three panel languages keep the goal', () => {
+  assert.equal(goalCorrection('Modificar: Selecciona Activo'), 'Selecciona Activo')
+  assert.equal(goalCorrection('Revise: Select Active'), 'Select Active')
+  assert.equal(goalCorrection('改口：选择进行中'), '选择进行中')
+  assert.equal(goalCorrection('Modificar un archivo'), undefined)
+})
 
 const click = { name: 'click', x: 30, y: 40 }
 const done = { name: 'done', text: 'OK' }
@@ -15,6 +23,41 @@ function harness(extra = {}, config = {}) {
   session.config = { ...session.config, ...config }
   return { session, actions, states }
 }
+
+test('interrupted typing retains dispatched counts and rejects callbacks from an older task', async () => {
+  let report
+  const { session } = harness({
+    perform: async (_action, _config, _signal, _focus, _press, _ax, progress) => {
+      report = progress
+      progress({ dispatched: 12 })
+      session.takeOver()
+      progress({ dispatched: 25, complete: true })
+    },
+  })
+  const work = session.submitActions([{ name: 'type', text: '中😀' + 'x'.repeat(23) }])
+  if (session.state.phase === 'review') session.review(session.state.id, true)
+  await work
+  assert.equal(session.state.phase, 'paused')
+  assert.deepEqual(session.task.inputProgress, { dispatched: 25, total: 25, uncertain: false, complete: true })
+  report({ dispatched: 0, uncertain: true })
+  assert.equal(session.task.inputProgress.uncertain, false)
+  session.stop()
+  assert.equal(session.task, null)
+  const oldReport = report
+  let nextReport
+  let nextUncertain
+  session.host.perform = async (_action, _config, _signal, _focus, _press, _ax, progress) => {
+    nextReport = progress
+    progress({ dispatched: 3, complete: true })
+    oldReport({ dispatched: 25, uncertain: true })
+    nextUncertain = session.task.inputProgress.uncertain
+  }
+  const next = session.submitActions([{ name: 'type', text: 'abc' }])
+  if (session.state.phase === 'review') session.review(session.state.id, true)
+  await next
+  assert.notEqual(report, nextReport)
+  assert.equal(nextUncertain, false)
+})
 
 test('an explicit Edge URL replaces the old approval and opens once without a model or pointer input', async () => {
   const opened = []
@@ -104,7 +147,7 @@ test('MCP checks the full command before dispatch and preserves local OCR approv
   session.review(session.state.id, true)
   await pending
   assert.equal(actions[1][ocrTarget], 'Save')
-  assert.equal(session.state.phase, 'done')
+  assert.equal(session.state.phase, 'done', session.state.text)
 })
 
 test('submitActions and submitLocalCommand invoke onAccepted only after validation and before interrupting', async () => {
@@ -1094,9 +1137,378 @@ test('takeover during dispatch prevents an accidental replay on resume', async (
   hold.resolve()
   await pending
   await session.resume()
-  assert.equal(session.state.phase, 'idle')
+  assert.equal(session.state.phase, 'paused')
   assert.equal(calls, 1)
-  assert.match(session.state.text, /已中断/)
+  assert.match(session.state.text, /核验|确认/)
+})
+
+test('unknown recovery evidence keeps the task paused and never repeats input', async () => {
+  let calls = 0
+  const { session } = harness({
+    plan: () => [click, done],
+    perform: async () => {
+      calls++
+      session.takeOver()
+    },
+    checkInputRecovery: async () => ({ status: 'unknown' }),
+  }, { mode: 'vision' })
+  const pending = session.submit('select')
+  await pending
+  await session.resume()
+  await session.resume()
+  assert.equal(session.state.phase, 'paused')
+  assert.equal(calls, 1)
+})
+
+test('stopping an interrupted task releases its one-use verifier token', async () => {
+  const released = []
+  const { session } = harness({
+    plan: () => [click, done],
+    perform: async () => {
+      session.task.inputRecoveryToken = 'one-use'
+      session.takeOver()
+    },
+    releaseInputRecovery: (token) => released.push(token),
+  }, { mode: 'vision' })
+  await session.submit('select')
+  assert.equal(session.state.phase, 'paused')
+  session.stop()
+  assert.deepEqual(released, ['one-use'])
+  assert.equal(session.task, null)
+})
+
+test('two recovery requests and Stop during verification cause no new input', async () => {
+  const checkStarted = Promise.withResolvers()
+  const checkHeld = Promise.withResolvers()
+  let checks = 0
+  let writes = 0
+  const { session } = harness({
+    plan: () => [{ name: 'type', text: '项目计划' }, done],
+    perform: async () => {
+      writes++
+      session.takeOver()
+    },
+    checkInputRecovery: async () => {
+      checks++
+      checkStarted.resolve()
+      return checkHeld.promise
+    },
+  }, { mode: 'vision' })
+  await session.submit('write')
+  assert.equal(session.state.phase, 'paused')
+  Object.assign(session.task.interruptedInput, { token: 'once', authorization: { granted: true } })
+  const first = session.resume()
+  await checkStarted.promise
+  const second = session.resume()
+  session.stop()
+  checkHeld.resolve({ status: 'complete' })
+  await Promise.all([first, second])
+  assert.equal(checks, 1)
+  assert.equal(writes, 1)
+  assert.equal(session.state.phase, 'idle')
+})
+
+test('local input verification requires a fresh manual opt-in', async () => {
+  const { session } = harness({
+    captureInputRecovery: async () => ({ status: 'captured', token: 'once' }),
+  }, { desktop: true })
+  for (const verifyInput of [false, true]) {
+    const controller = new AbortController()
+    const pending = session.ask({ name: 'type', text: 'hello' }, controller.signal)
+    assert.equal(session.state.phase, 'review')
+    assert.equal(session.state.verifyInputAvailable, true)
+    const approvalId = session.state.id
+    session.review(approvalId, true, { verifyInput })
+    assert.deepEqual(await pending, { verifyInput, approvalId })
+  }
+})
+
+test('Windows text recovery never replays the original local command after confirmation', async () => {
+  const released = []
+  const writes = []
+  const { session } = harness({
+    focusToken: () => 'editor',
+    captureInputRecovery: async () => ({ status: 'captured', token: 'local' }),
+    checkInputRecovery: async () => ({ status: 'complete' }),
+    releaseInputRecovery: token => released.push(token),
+    perform: async (action) => {
+      writes.push(action.text)
+      session.takeOver()
+    },
+  }, { desktop: true, mode: 'local', askPolicy: 'always' })
+  const work = session.submit('输入“项目计划”')
+  await tick()
+  assert.equal(session.state.verifyInputAvailable, true)
+  session.review(session.state.id, true, { verifyInput: true })
+  await work
+  assert.equal(session.state.phase, 'paused')
+  await session.resume()
+  assert.equal(session.state.phase, 'done')
+  assert.deepEqual(writes, ['项目计划'])
+  assert.deepEqual(released, ['local'])
+})
+
+test('stopping an approval capture releases even a late verifier token and never types', async () => {
+  const capture = Promise.withResolvers()
+  const released = []
+  const { session, actions } = harness({
+    focusToken: () => 'editor',
+    captureInputRecovery: () => capture.promise,
+    releaseInputRecovery: token => released.push(token),
+  }, { desktop: true, mode: 'local', askPolicy: 'always' })
+  const work = session.submit('输入“项目计划”')
+  await tick()
+  session.review(session.state.id, true, { verifyInput: true })
+  await tick()
+  session.stop()
+  capture.resolve({ status: 'captured', token: 'late' })
+  await work
+  await tick()
+  assert.deepEqual(released, ['late'])
+  assert.deepEqual(actions, [])
+})
+
+test('voice interrupts verification, original typing and suffix approval without stale dispatch', async () => {
+  for (const phase of ['capture', 'typing', 'approval']) {
+    const writes = []
+    const released = []
+    const { session } = harness({
+      focusToken: () => 'editor',
+      captureInputRecovery: async () => {
+        if (phase === 'capture') session.holdVoiceInput()()
+        return { status: 'captured', token: 'voice' }
+      },
+      checkInputRecovery: async () => ({ status: 'prefix', prefixLength: 2 }),
+      releaseInputRecovery: token => released.push(token),
+      perform: async (action) => {
+        writes.push(action.text)
+        if (phase === 'typing') session.holdVoiceInput()()
+        else session.takeOver()
+      },
+    }, { desktop: true, mode: 'local', askPolicy: 'always' })
+    const work = session.submit('输入“项目计划”')
+    await tick()
+    session.review(session.state.id, true, { verifyInput: true })
+    await work
+    assert.equal(session.state.phase, 'paused')
+    if (phase === 'capture') {
+      assert.deepEqual(writes, [])
+      assert.deepEqual(released, ['voice'])
+      continue
+    }
+    assert.equal(session.task.interruptedInput.settled, true)
+    const recovery = session.resume()
+    await tick()
+    assert.equal(session.state.phase, 'review')
+    session.holdVoiceInput()
+    await recovery
+    assert.equal(session.state.phase, 'paused')
+    assert.deepEqual(writes, ['项目计划'])
+    session.stop()
+    assert.deepEqual(released, ['voice'])
+  }
+})
+
+test('sensitive text or an unsupported workflow cannot authorize a verifier read', async () => {
+  for (const [text, task] of [['sk-' + 'a'.repeat(48), {}], ['hello', { workflow: {} }], ['hello', { live: {} }]]) {
+    const { session } = harness({ captureInputRecovery: () => assert.fail('unexpected capture') }, { desktop: true })
+    session.task = { ...task, history: [], activity: { change() {} } }
+    const pending = session.ask({ name: 'type', text }, new AbortController().signal)
+    assert.ok(!session.state.verifyInputAvailable)
+    session.review(session.state.id, true, { verifyInput: true })
+    assert.equal((await pending).verifyInput, false)
+  }
+})
+
+test('interrupted text only offers the verified suffix for a fresh approval', async () => {
+  let text = ''
+  const writes = []
+  const { session } = harness({
+    plan: ({ rounds }) => rounds > 1 ? [done] : [{ name: 'type', text: '项目计划' }, done],
+    focusToken: () => 'editor',
+    perform: async (action) => {
+      writes.push(action.text)
+      text += action.text === '项目计划' ? '项目' : action.text
+      if (writes.length === 1) session.takeOver()
+    },
+    checkInputRecovery: async () => ({
+      status: text === '项目计划' ? 'complete' : 'prefix',
+      prefixLength: Array.from(text).length,
+    }),
+  }, { mode: 'vision' })
+  const pending = session.submit('write')
+  if (session.state.phase === 'review') session.review(session.state.id, true)
+  await pending
+  assert.equal(session.state.phase, 'paused')
+  Object.assign(session.task.interruptedInput, { token: 'editor-token', authorization: { granted: true } })
+  const resumed = session.resume()
+  await tick()
+  assert.equal(session.state.phase, 'review')
+  assert.match(session.state.text, /计划/)
+  session.review(session.state.id, true)
+  await resumed
+  assert.equal(text, '项目计划')
+  assert.deepEqual(writes, ['项目计划', '计划'])
+})
+
+test('moving the insertion point during suffix approval prevents another write', async () => {
+  let checks = 0
+  let writes = 0
+  const { session } = harness({
+    plan: ({ rounds }) => rounds > 1 ? [done] : [{ name: 'type', text: '项目计划' }, done],
+    focusToken: () => 'editor',
+    perform: async () => {
+      writes++
+      session.takeOver()
+    },
+    checkInputRecovery: async () => {
+      checks++
+      return checks === 1 ? { status: 'prefix', prefixLength: 2 } : { status: 'unknown' }
+    },
+  }, { mode: 'vision' })
+  const pending = session.submit('write')
+  if (session.state.phase === 'review') session.review(session.state.id, true)
+  await pending
+  Object.assign(session.task.interruptedInput, { token: 'editor-token', authorization: { granted: true } })
+  const resumed = session.resume()
+  await tick()
+  session.review(session.state.id, true)
+  await resumed
+  assert.equal(session.state.phase, 'paused')
+  assert.equal(writes, 1)
+})
+
+test('local editor fixture recovers a prefix through the real session approval path', async () => {
+  const editor = createRecoveryEditor()
+  const verifier = editor.createVerifier()
+  let pendingInput
+  const { session } = harness({
+    focusToken: () => editor.getFocusToken(),
+    plan: ({ rounds }) => rounds > 1 ? [done] : [{ name: 'type', text: '项目计划' }, done],
+    perform: editor.createPerformHandler((handle) => {
+      pendingInput = handle
+      if (editor.getRecord().typePerformCount === 1) {
+        handle.applyPrefix(2)
+        session.takeOver()
+        handle.resolve()
+      } else {
+        handle.applyAll()
+        handle.resolve()
+      }
+    }),
+    captureInputRecovery: ({ action, focus, authorization, signal }) => verifier.capture({
+      authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+      window: { focusToken: focus },
+      scope: { shared: true },
+      expectedText: action.text,
+      signal,
+    }),
+    checkInputRecovery: ({ token, authorization }, signal) => verifier.check({
+      token,
+      authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+      window: { focusToken: editor.getFocusToken() },
+      scope: { shared: true },
+      signal,
+    }),
+    releaseInputRecovery: (token) => verifier.release(token),
+  }, { mode: 'vision', desktop: true })
+  const work = session.submit('write')
+  await tick()
+  assert.equal(session.state.phase, 'review')
+  session.review(session.state.id, true, { verifyInput: true })
+  await work
+  assert.equal(session.state.phase, 'paused')
+  assert.ok(pendingInput)
+  const recovered = session.resume()
+  await tick()
+  assert.equal(session.state.phase, 'review')
+  session.review(session.state.id, true)
+  await recovered
+  assert.equal(editor.getText(), '项目计划')
+  assert.equal(editor.getRecord().typePerformCount, 2)
+  assert.equal(editor.getRecord().sendCount, 0)
+})
+
+test('a fully landed editor action with a delayed acknowledgement is never typed again', async () => {
+  const editor = createRecoveryEditor()
+  const verifier = editor.createVerifier()
+  const auth = { granted: true, taskId: 'fixture-task', approvalId: 'fixture-review' }
+  const capture = await verifier.capture({
+    authorization: auth,
+    window: { focusToken: editor.getFocusToken() },
+    scope: { shared: true },
+    expectedText: '项目计划',
+  })
+  assert.equal(capture.status, 'captured')
+  const held = Promise.withResolvers()
+  let calls = 0
+  const { session } = harness({
+    plan: ({ rounds, observe }) => {
+      observe({ hash: String(rounds) })
+      return rounds > 1 ? [done] : [{ name: 'type', text: '项目计划' }, done]
+    },
+    perform: async () => {
+      calls++
+      editor.insertText('项目计划', { source: 'agent' })
+      session.takeOver()
+      await held.promise
+    },
+    checkInputRecovery: (_, signal) => verifier.check({
+      token: capture.token,
+      authorization: auth,
+      window: { focusToken: editor.getFocusToken() },
+      scope: { shared: true },
+      signal,
+    }),
+  }, { mode: 'vision' })
+  const work = session.submit('write')
+  await tick()
+  held.resolve()
+  await work
+  Object.assign(session.task.interruptedInput, { token: capture.token, authorization: auth })
+  await session.resume()
+  assert.equal(session.state.phase, 'done')
+  assert.equal(editor.getText(), '项目计划')
+  assert.equal(calls, 1)
+  assert.notEqual(session.state.phase, 'error', session.state.text)
+})
+
+test('a manual edit in the editor fixture keeps recovery paused without another input', async () => {
+  const editor = createRecoveryEditor()
+  const verifier = editor.createVerifier()
+  const auth = { granted: true, taskId: 'fixture-task', approvalId: 'fixture-review' }
+  const capture = await verifier.capture({
+    authorization: auth,
+    window: { focusToken: editor.getFocusToken() },
+    scope: { shared: true },
+    expectedText: '项目计划',
+  })
+  assert.equal(capture.status, 'captured')
+  let calls = 0
+  const { session } = harness({
+    plan: () => [{ name: 'type', text: '项目计划' }, done],
+    perform: async () => {
+      calls++
+      editor.insertText('项目', { source: 'agent' })
+      session.takeOver()
+    },
+    checkInputRecovery: (_, signal) => verifier.check({
+      token: capture.token,
+      authorization: auth,
+      window: { focusToken: editor.getFocusToken() },
+      scope: { shared: true },
+      signal,
+    }),
+  }, { mode: 'vision' })
+  const work = session.submit('write')
+  await tick()
+  await work
+  editor.replaceText('新项目')
+  Object.assign(session.task.interruptedInput, { token: capture.token, authorization: auth })
+  await session.resume()
+  assert.equal(session.state.phase, 'paused')
+  assert.equal(editor.getText(), '新项目')
+  assert.equal(calls, 1)
 })
 
 test('takeover while re-observing cannot turn a stale confirmation into a second click', async () => {
@@ -3181,4 +3593,324 @@ test('movePanel runs without approval, acts as a frame boundary before blind cli
   assert.equal(guide.session.state.phase, 'done')
   assert.equal(guideActions[0].name, 'movePanel')
   assert.equal(guideActions[1].name, 'mark')
+})
+
+test('issue #176: spoken EN/ZH revisions keep completed steps, drop stale approvals, and avoid repeating clicks', async () => {
+  const openFilters = { name: 'click', x: 120, y: 80 }
+  const chooseCompleted = { name: 'click', x: 120, y: 180 }
+  const chooseActive = { name: 'click', x: 120, y: 240 }
+
+  async function waitForReview(s, prevId = null) {
+    for (let i = 0; i < 200 && !(s.state.phase === 'review' && s.state.id !== prevId); i++) {
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    assert.equal(s.state.phase, 'review')
+    assert.notEqual(s.state.id, prevId)
+    return s.state.id
+  }
+
+  for (const scenario of [
+    {
+      initial: 'Open Filters and choose Completed.',
+      revision: 'Actually … Active. Leave the date range alone.',
+      expectedRevision: 'Active. Leave the date range alone.',
+    },
+    {
+      initial: '打开筛选并选择已完成',
+      revision: '不对，选择进行中，日期范围别动',
+      expectedRevision: '选择进行中，日期范围别动',
+    },
+  ]) {
+    const seen = []
+    const { session, actions } = harness(
+      {
+        focusToken: () => 'filters-app',
+        plan(task) {
+          seen.push({ goal: task.goal, history: task.history.slice(), rounds: task.rounds })
+          task.observe({ hash: String(seen.length) })
+          if (typeof task.goal === 'string') {
+            if (task.history.length === 0) return [openFilters]
+            return [chooseCompleted]
+          }
+          if (task.history.length === 1) return [chooseActive]
+          return [done]
+        },
+      },
+      { desktop: true, mode: 'vision', reviseGoal: true, countdown: false, speed: 'fast' },
+    )
+
+    const initialRun = session.submit(scenario.initial)
+    const id1 = await waitForReview(session)
+    session.review(id1, true)
+    const staleId = await waitForReview(session, id1)
+
+    const revisedRun = session.submit(scenario.revision, { voice: true })
+    const id3 = await waitForReview(session, staleId)
+    assert.notEqual(id3, staleId)
+
+    // Late resolution of the superseded Completed approval must do nothing.
+    session.review(staleId, true)
+    await initialRun
+    assert.deepEqual(actions, [openFilters])
+
+    // Planner saw the preserved completed step and continued round counter.
+    assert.deepEqual(seen[2].goal, {
+      originalRequest: scenario.initial,
+      revisions: [scenario.expectedRevision],
+    })
+    assert.deepEqual(seen[2].history, [openFilters])
+    assert.equal(seen[2].rounds, 3)
+
+    session.review(id3, true)
+    await revisedRun
+    assert.equal(session.state.phase, 'done')
+    assert.deepEqual(actions, [openFilters, chooseActive])
+  }
+})
+
+test('issue #176: revising twice preserves progress, stops on window mismatch, and lets a fresh task start cleanly', async () => {
+  const step1 = { name: 'click', x: 100, y: 100 }
+  const step2 = { name: 'click', x: 200, y: 200 }
+  const step3 = { name: 'click', x: 300, y: 300 }
+  let activeWindow = 'filters-app'
+  const seen = []
+
+  const { session, actions } = harness(
+    {
+      focusToken: () => activeWindow,
+      plan(task) {
+        seen.push({ goal: task.goal, history: task.history.slice(), rounds: task.rounds })
+        task.observe({ hash: String(seen.length) })
+        if (task.goal === 'Check inbox') return [done]
+        if (task.history.length === 0) return [step1]
+        if (task.history.length === 1) return [step2]
+        return [step3]
+      },
+    },
+    { desktop: true, mode: 'vision', reviseGoal: true, countdown: false, speed: 'fast' },
+  )
+
+  async function waitForReview(prevId = null) {
+    for (let i = 0; i < 200 && !(session.state.phase === 'review' && session.state.id !== prevId); i++) {
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    assert.equal(session.state.phase, 'review')
+    assert.notEqual(session.state.id, prevId)
+    return session.state.id
+  }
+
+  const run1 = session.submit('Open Filters and choose Completed')
+  const id1 = await waitForReview()
+  session.review(id1, true)
+  const id2 = await waitForReview(id1)
+
+  const run2 = session.submit('Actually choose Active', { voice: true })
+  await run1
+  const id3 = await waitForReview(id2)
+  session.review(id3, true)
+  const id4 = await waitForReview(id3)
+
+  const run3 = session.submit('Instead, sort by newest', { voice: true })
+  await run2
+  await waitForReview(id4)
+  assert.deepEqual(seen.at(-1).history, [step1, step2])
+  assert.equal(seen.at(-1).rounds, 5)
+
+  // Switch to another window and try a 3rd revision: must fail on target mismatch even with rounds > 1.
+  activeWindow = 'mail-app'
+  await session.submit('Actually sort by oldest', { voice: true })
+  await run3
+  assert.equal(session.state.phase, 'error')
+  assert.match(session.state.text, /原窗口/)
+  assert.deepEqual(actions, [step1, step2])
+
+  // A new unrelated command in the new window starts cleanly with empty history and round 1.
+  await session.submit('Check inbox')
+  assert.equal(session.state.phase, 'done')
+  assert.deepEqual(seen.at(-1).history, [])
+  assert.equal(seen.at(-1).rounds, 1)
+})
+
+test('issue #176: bare actually/不对 pauses for delayed replacement, and cancel or timeout fires zero old actions', async () => {
+  const openFilters = { name: 'click', x: 120, y: 80 }
+  const chooseCompleted = { name: 'click', x: 120, y: 180 }
+  const chooseActive = { name: 'click', x: 120, y: 240 }
+
+  async function waitForReview(s, prevId = null) {
+    for (let i = 0; i < 200 && !(s.state.phase === 'review' && s.state.id !== prevId); i++) {
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    assert.equal(s.state.phase, 'review')
+    return s.state.id
+  }
+
+  // 1) Delayed replacement succeeds with preserved progress.
+  {
+    const seen = []
+    const { session, actions } = harness(
+      {
+        focusToken: () => 'filters-app',
+        plan(task) {
+          seen.push({ goal: task.goal, history: task.history.slice(), rounds: task.rounds })
+          task.observe({ hash: String(seen.length) })
+          if (typeof task.goal === 'string') return task.history.length === 0 ? [openFilters] : [chooseCompleted]
+          return task.history.length === 1 ? [chooseActive] : [done]
+        },
+      },
+      { desktop: true, mode: 'vision', reviseGoal: true, countdown: false, speed: 'fast' },
+    )
+    const run1 = session.submit('Open Filters and choose Completed')
+    const id1 = await waitForReview(session)
+    session.review(id1, true)
+    const staleId = await waitForReview(session, id1)
+
+    await session.submit('actually', { voice: true })
+    await run1
+    assert.equal(session.state.phase, 'paused')
+    assert.equal(session.state.awaitingRevision, true)
+    session.review(staleId, true)
+    assert.deepEqual(actions, [openFilters])
+
+    const run2 = session.submit('Active. Leave the date range alone.', { voice: true })
+    const id3 = await waitForReview(session, staleId)
+    assert.deepEqual(seen.at(-1).history, [openFilters])
+    session.review(id3, true)
+    await run2
+    assert.equal(session.state.phase, 'done')
+    assert.deepEqual(actions, [openFilters, chooseActive])
+  }
+
+  // 2) Cancel after "不对" fires zero old actions.
+  {
+    const { session, actions } = harness(
+      {
+        focusToken: () => 'filters-app',
+        plan(task) {
+          task.observe({ hash: '1' })
+          return [chooseCompleted]
+        },
+      },
+      { desktop: true, mode: 'vision', reviseGoal: true, countdown: false, speed: 'fast' },
+    )
+    const run1 = session.submit('选择已完成')
+    const staleId = await waitForReview(session)
+    await session.submit('不对', { voice: true })
+    await run1
+    assert.equal(session.state.phase, 'paused')
+    session.submit('取消', { voice: true })
+    assert.equal(session.state.phase, 'idle')
+    session.review(staleId, true)
+    assert.deepEqual(actions, [])
+  }
+
+  // 3) Timeout after "actually" cancels cleanly and fires zero old actions.
+  {
+    const actions = []
+    let state
+    const session = new Session(
+      {
+        focusToken: () => 'filters-app',
+        plan(task) {
+          task.observe({ hash: '1' })
+          return [chooseCompleted]
+        },
+        perform: (a) => actions.push(a),
+      },
+      (s) => (state = s),
+      { revisionWaitMs: 25 },
+    )
+    session.config = { ...session.config, desktop: true, mode: 'vision', reviseGoal: true, countdown: false, speed: 'fast' }
+    const run1 = session.submit('Choose Completed')
+    const staleId = await waitForReview(session)
+    await session.submit('actually', { voice: true })
+    await run1
+    assert.equal(state.phase, 'paused')
+    await new Promise((r) => setTimeout(r, 60))
+    assert.equal(state.phase, 'idle')
+    session.review(staleId, true)
+    assert.deepEqual(actions, [])
+  }
+})
+
+test('issue #176: revisions cannot reset hard round/step limits or inherit grouped send approval', async () => {
+  async function waitForReview(s, prevId = null) {
+    for (let i = 0; i < 200 && !(s.state.phase === 'review' && s.state.id !== prevId); i++) {
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    assert.equal(s.state.phase, 'review')
+    return s.state.id
+  }
+
+  // 1) Hard maxRounds cannot be bypassed by revising.
+  {
+    let state
+    const session = new Session(
+      {
+        focusToken: () => 'app',
+        plan(task) {
+          task.observe({ hash: String(task.rounds) })
+          return [{ name: 'click', x: 100 + task.rounds * 20, y: 100 }]
+        },
+        perform() {},
+      },
+      (s) => (state = s),
+      { maxRounds: 2, roundsPerCheckpoint: 2 },
+    )
+    session.config = { ...session.config, desktop: true, mode: 'vision', reviseGoal: true, countdown: false, speed: 'fast' }
+    const r1 = session.submit('Click first then second')
+    const id1 = await waitForReview(session)
+    session.review(id1, true)
+    await waitForReview(session, id1)
+    await session.submit('Actually click third', { voice: true })
+    await r1
+    assert.equal(state.phase, 'error')
+    assert.match(state.text, /2 轮上限/)
+  }
+
+  // 2) Grouped task approval is revoked on revision; Send requires fresh review.
+  {
+    const step1 = { name: 'click', x: 150, y: 150 }
+    const sendClick = { name: 'click', x: 400, y: 400, review: 'Send message' }
+    const revisedClick = { name: 'click', x: 260, y: 260 }
+    let reviewCount = 0
+    let state
+    const session = new Session(
+      {
+        focusToken: () => 'mail-app',
+        plan(task) {
+          task.observe({ hash: String(task.rounds) })
+          if (typeof task.goal === 'string') return task.history.length === 0 ? [step1] : [sendClick]
+          return task.history.length === 1 ? [revisedClick] : [done]
+        },
+        perform() {},
+      },
+      (s) => {
+        state = s
+        if (s.phase === 'review') reviewCount++
+      },
+    )
+    session.config = {
+      ...session.config,
+      desktop: true,
+      mode: 'vision',
+      reviseGoal: true,
+      taskReview: true,
+      countdown: false,
+      speed: 'fast',
+    }
+    const r1 = session.submit('Draft reply and send')
+    const id1 = await waitForReview(session)
+    session.review(id1, true)
+    const id2 = await waitForReview(session, id1)
+    const beforeReviseReviews = reviewCount
+
+    const r2 = session.submit('Actually select Alex instead', { voice: true })
+    await r1
+    const id3 = await waitForReview(session, id2)
+    assert.equal(reviewCount, beforeReviseReviews + 1)
+    assert.equal(session.task.approvedFocus, undefined)
+    session.review(id3, true)
+    await r2
+    assert.equal(state.phase, 'done')
+  }
 })

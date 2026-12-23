@@ -235,3 +235,39 @@ test('a spoken target wakes idle backoff and all hints and readers share one fra
   await advance(100)
   assert.equal(state.calls.length, 6)
 })
+
+test('slow compositor capture succeeds with slowMaxAge while keeping post-input, staleness, and upper bounds', async (t) => {
+  let captureMs = 450
+  const { stream, state, advance } = setup(t, (s) => {
+    const started = s.clock
+    s.clock += captureMs
+    return `frame@${started}`
+  })
+  stream.start('turn')
+  assert.equal(await stream.read(signal(), { maxAge: 110, slowMaxAge: 3000 }), 'frame@0')
+  assert.equal(state.calls.length, 1)
+
+  // Polling backs off to at least capture duration instead of re-capturing every 100 ms.
+  await advance(200)
+  assert.equal(state.calls.length, 1)
+  // After maxAge past completion, the cached slow frame is stale and must be refreshed.
+  assert.equal(stream.peek({ maxAge: 110, slowMaxAge: 3000 }), null)
+
+  // Post-input barrier still requires a capture started at or after `after`.
+  const after = state.clock
+  assert.equal(await stream.read(signal(), { after, maxAge: 360, slowMaxAge: 3000 }), `frame@${after}`)
+  assert.equal(state.calls.length, 2)
+
+  // A fast capture that sat idle past maxAge is still rejected even with slowMaxAge set.
+  captureMs = 30
+  stream.invalidate()
+  const fastAfter = state.clock
+  assert.equal(await stream.read(signal(), { after: fastAfter, maxAge: 110, slowMaxAge: 3000 }), `frame@${fastAfter}`)
+  state.clock += 200
+  assert.equal(stream.peek({ maxAge: 110, slowMaxAge: 3000 }), null)
+
+  // Captures exceeding slowMaxAge still fail boundedly.
+  captureMs = 3500
+  stream.invalidate()
+  await assert.rejects(stream.read(signal(), { after: state.clock, maxAge: 110, slowMaxAge: 3000 }), /已过期/)
+})

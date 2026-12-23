@@ -2,7 +2,7 @@ import { observedLabel, ocrTarget, parseResult } from '../src/actions.mjs'
 import { paletteNames } from '../src/canvas-state.mjs'
 import { bindTextClick, resolveLabel } from './ocr.mjs'
 import { comparisonRequested, compareRows } from './ocr-comparison.mjs'
-import { instructions, messagingInstructions, requestText } from './vision.mjs'
+import { instructions, messagingInstructions, requestText, walkthroughInstructions } from './vision.mjs'
 
 export function isDeepSeekTextModel(model) {
   return /^deepseek-v4\.1-flash(?:-\d{4})?$/.test(model)
@@ -194,13 +194,20 @@ export async function textPlan(config, task, labels, signal, send = fetch) {
       : 'Evaluate the displayed table first. Return only the comparison object described in the instructions.'
   }
   const revision = typeof task.goal === 'object' ? revisionInstructions : ''
+  const walkthroughSystem = task.walkthrough
+    ? walkthroughInstructions +
+      '\n' +
+      (labels
+        ? 'Use exact OCR target IDs from screenText/screenColumns as target for mark, e.g. {"actions":[{"name":"mark","target":"t3","label":"...","note":"..."}]}. Never output click, type, key, drag, or scroll.'
+        : 'Use exact control IDs from practiceCanvasControls as target for mark, e.g. {"actions":[{"name":"mark","target":"dusk","label":"...","note":"..."}]}. Never output click, type, key, drag, or scroll.')
+    : null
   const executionInstructions = labels
     ? (revision ? ocrRevisionInstructions : '') + ocrInstructions + revision
     : instructions + revision + '\n' + canvasInstructions + canvasStateInstructions
   const deepseek = isDeepSeekTextModel(config.model)
   // For revised OCR tasks without a local comparison, the planner must
   // reconcile the new constraints and the changes already on screen.
-  const reasonedRevision = deepseek && labels && revision && !needsComparison
+  const reasonedRevision = !task.walkthrough && deepseek && labels && revision && !needsComparison
   const req = {
     model: config.model,
     stream: false,
@@ -214,8 +221,9 @@ export async function textPlan(config, task, labels, signal, send = fetch) {
     messages: [
       {
         role: 'system',
-        content:
-          needsComparison && !input.comparisonResult
+        content: walkthroughSystem
+          ? walkthroughSystem
+          : needsComparison && !input.comparisonResult
             ? comparisonInstructions + revision
             : executionInstructions + (input.comparisonResult ? comparisonResultInstructions : ''),
       },

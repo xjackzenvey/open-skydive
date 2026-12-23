@@ -16,10 +16,45 @@ const flags = [
 // Tests never need access to a real macOS Keychain.
 if (process.platform === 'darwin') flags.push('--use-mock-keychain')
 if (process.env.SKYDIVE_TEST_NO_SANDBOX === '1') flags.push('--no-sandbox')
+const CLEAN_ENV = {
+  BASE_URL: '',
+  AUTH_TOKEN: '',
+  OPENAI_BASE_URL: '',
+  OPENAI_API_KEY: '',
+  OPENAI_REALTIME_MODEL: '',
+  OPENAI_REALTIME_VOICE: '',
+  SKYDIVE_PROVIDER: '',
+  SKYDIVE_MODEL: '',
+  SKYDIVE_ALTERNATE_MODEL: '',
+  SKYDIVE_EFFORT: '',
+  DEEPSEEK_API_KEY: '',
+  GEMINI_API_KEY: '',
+  GEMINI_MODEL: '',
+  GEMINI_LIVE_MODEL: '',
+  ANTHROPIC_API_KEY: '',
+  ANTHROPIC_MODEL: '',
+  CHAT_BASE_URL: '',
+  CHAT_API_KEY: '',
+  CHAT_MODEL: '',
+  OPENROUTER_API_KEY: '',
+  OPENROUTER_MODEL: '',
+  SKYDIVE_CODEX_ENABLED: '',
+  SKYDIVE_CODEX_MODEL: '',
+  SKYDIVE_CODEX_EFFORT: '',
+  DASHSCOPE_API_KEY: '',
+  DASHSCOPE_WORKSPACE_ID: '',
+  QWEN_REALTIME_URL: '',
+  QWEN_REALTIME_MODEL: '',
+  VALEN_API_KEY: '',
+  DECISION_BASE_URL: '',
+  DECISION_API_KEY: '',
+  TYPESAFE_API_KEY: '',
+  JEV_API_KEY: '',
+}
 let app
 try {
-  const launch = (env) => _electron.launch({
-    env,
+  const launch = (env = {}) => _electron.launch({
+    env: { ...process.env, ...CLEAN_ENV, ...env },
     executablePath: exe || createRequire(import.meta.url)('electron'),
     args: exe ? flags : [...flags, '.'],
     timeout: 30000,
@@ -33,15 +68,104 @@ try {
   p.on('pageerror', (e) => errors.push(e.message))
   await p.waitForSelector('body[data-ready=yes]')
   assert(await $('launch').isVisible())
+  const mac = process.platform === 'darwin'
+  if (mac) {
+    assert(await $('macIntro').isVisible())
+    assert(await $('welcome').isHidden())
+    await app.evaluate(({ systemPreferences }) => {
+      systemPreferences.isTrustedAccessibilityClient = () => globalThis.granted === true
+      systemPreferences.getMediaAccessStatus = (kind) =>
+        kind === 'screen' && globalThis.granted ? 'granted' : 'not-determined'
+      systemPreferences.askForMediaAccess = () => { throw Error('Unexpected microphone request') }
+    })
+    await $('macNext').click()
+    await $('macAccess').waitFor()
+    assert(await $('macNext').isDisabled())
+    await p.reload()
+    await $('macAccess').waitFor()
+    await app.evaluate(() => { globalThis.granted = true })
+    await $('macCheck').click()
+    await $('macNext').click()
+    await $('macMicPermission').waitFor()
+    await $('macNext').click()
+    assert(await $('macKeys').isVisible())
+    await $('macNext').click()
+    await $('macNext').click()
+    await app.evaluate(({ app }) => app.emit('activate'))
+    await $('macText').waitFor()
+    assert.equal((await boot()).settings.desktop, false)
+    await $('macModels').click()
+    assert(await $('launchCredentials').isHidden())
+    assert(await $('launchCodexPanel').isHidden())
+    await $('launchApiKey').click()
+  }
   if ((await boot()).standby) await $('launchBack').click()
-  assert(await $('launchDemo').isVisible())
-  assert(await $('launchKey').isHidden())
-  await $('welcomeDesktop').click()
+  if (!mac) {
+    assert(await $('launchDemo').isVisible())
+    assert(await $('launchKey').isHidden())
+    await $('welcomeDesktop').click()
+  }
   for (const id of ['launchCodex', 'launchApiKey', 'launchLocal', 'launchCustom'])
     assert(await $(id).isVisible())
   assert.equal(await $('launchApiKey').getAttribute('aria-pressed'), 'true')
   for (const id of ['launchOpenAI', 'launchDeepSeek', 'launchGemini', 'launchNvidia', 'launchAnthropic', 'launchOpenRouter'])
     assert(await $(id).isVisible())
+  // A late result must not appear in a new settings form. No network or real keys.
+  await app.evaluate(() => {
+    globalThis.savedWebSocket = globalThis.WebSocket
+    globalThis.WebSocket = class extends EventTarget {
+      readyState = 1
+      constructor() {
+        super()
+        globalThis.probeSocket = this
+        setTimeout(() => this.dispatchEvent(new Event('open')), 0)
+      }
+      send(data) { this.sent = JSON.parse(data).type }
+      close() { this.readyState = 3 }
+    }
+  })
+  try {
+    await $('launchQwen').click()
+    assert(await $('settings').isHidden())
+    assert(await $('launchModels').isHidden())
+    assert(await $('launchKey').isVisible())
+    assert(await $('launchOptions').isHidden())
+    assert(await $('launchSaveApiKey').isDisabled())
+    await $('launchKey').fill('sk-ws-test-fixture-only')
+    assert(await $('launchSaveApiKey').isEnabled())
+    assert(await $('launchTest').isEnabled())
+    await $('launchGemini').click()
+    assert.equal(await $('launchKey').inputValue(), '')
+    await $('launchQwen').click()
+    await $('launchSettings').click()
+    await $('qwenKey').fill('test-fixture-only')
+    await $('qwenModelPreset').selectOption('qwen3.5-omni-flash-realtime')
+    await $('qwenVoicePreset').selectOption('Mia')
+    assert.equal(await $('qwenVoice').inputValue(), 'Mia')
+    await $('testQwen').click()
+    await p.waitForFunction(() => document.getElementById('qwenForm').inert)
+    await $('closeSettings').click()
+    await $('launchSettings').click()
+    assert.equal(await app.evaluate(() => {
+      const socket = globalThis.probeSocket
+      socket.dispatchEvent(new MessageEvent('message', { data: '{"type":"session.updated"}' }))
+      return socket.readyState
+    }), 3)
+    await boot()
+    assert.equal(await $('qwenResult').innerText(), '')
+    assert.equal(await $('qwenKey').inputValue(), '')
+    assert.equal(await $('qwenVoicePreset').inputValue(), 'Tina')
+    assert.equal(await $('qwenModelPreset').inputValue(), 'qwen3.8-omni-flash-realtime')
+    assert(await $('liveVoiceToggle').isDisabled())
+    await $('closeSettings').click()
+    await $('launchOpenAI').click()
+  } finally {
+    await app.evaluate(() => {
+      globalThis.WebSocket = globalThis.savedWebSocket
+      delete globalThis.savedWebSocket
+      delete globalThis.probeSocket
+    })
+  }
   assert.match(await $('launchTestNote').innerText(), /兼容性测试通过只表示能处理测试请求|only means the model handled the test request/)
   assert.equal(await $('brainSingle').getAttribute('aria-pressed'), 'true')
   assert.equal(await $('launchPrelocate').isChecked(), false)
@@ -70,7 +194,7 @@ try {
             output: [{ type: 'message', content: [{ type: 'output_text', text: '{"color":"blue"}' }] }],
           })
         }
-        if (url.href === 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent') {
+        if (url.href === 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent') {
           if (init.headers['x-goog-api-key'] !== 'AIzaLocalGeminiTestKey123' ||
               body.contents?.[0]?.parts?.[1]?.inlineData?.mimeType !== 'image/png')
             throw Error('Expected Gemini visual request')
@@ -132,12 +256,18 @@ try {
       assert.equal(await app.evaluate(() => globalThis.testFetchCount), countBeforeGemini)
       await $('launchKeyDetect').locator('button', { hasText: 'Gemini' }).click()
       assert.equal(await $('launchGemini').getAttribute('aria-pressed'), 'true')
+      assert.match(await $('launchKeyHint').innerText(), /gemini-helium/)
+      await $('launchPresets').getByText('gemini-4-carbon').click()
       await $('launchCreateKey').click()
       assert.equal(await app.evaluate(() => globalThis.testKeyUrl), 'https://aistudio.google.com/apikey')
       await $('launchTest').click()
       await p.waitForFunction(() => !document.querySelector('#launchTest').disabled)
       assert.match(await $('launchTestResult').innerText(), /图片测试通过|Image test passed/)
+      await $('launchModelId').fill('my-gemini-model')
+      assert(await $('launchTestResult').isHidden())
+      assert.match(await $('launchKeyHint').innerText(), /my-gemini-model/)
       await $('launchOpenAI').click()
+      assert.equal(await $('launchModelId').inputValue(), '')
       assert.equal(await $('launchKey').inputValue(), '')
       await $('launchKey').fill('local-openai-only')
       await $('launchTest').click()
@@ -183,11 +313,12 @@ try {
     await $('closeSettings').click()
   }
   await $('launchBack').click()
+  if (mac) await $('macMenu').click()
   // Keep the real pointer stationary. A simulated mouse can snap back to
   // the OS pointer and correctly trigger takeover mid-command on macOS.
   await p.bringToFront()
   const before = await boot()
-  await $('launchDemo').evaluate((button) => button.click())
+  await $(mac ? 'macExample' : 'launchDemo').evaluate((button) => button.click())
   await p.waitForFunction(() => document.querySelector('#feedback').dataset.phase === 'done').catch(async (error) => {
     throw Error('The offline demo did not finish: ' + await $('status').textContent(), { cause: error })
   })
@@ -376,7 +507,7 @@ try {
     // Gemini Settings save -> disclosure -> switch to local Ollama (pure local + dual remote warning) -> clear.
     await $('modelHelp').locator('summary').click()
     await $('provider').selectOption('gemini')
-    assert.equal(await $('modelId').inputValue(), 'gemini-2.5-flash')
+    assert.equal(await $('modelId').inputValue(), 'gemini-helium')
     assert.equal(await $('baseUrl').isVisible(), false)
     await $('apiKey').fill('AIzaSettingsGeminiTest99')
     assert(await $('providerKeyDetect').isVisible())
@@ -384,7 +515,7 @@ try {
     await p.waitForFunction(() => document.getElementById('mode').value === 'gemini')
     const gemState = await boot()
     assert.equal(gemState.defaultVisionSlot, 'gemini')
-    assert.equal(gemState.gemini.model, 'gemini-2.5-flash')
+    assert.equal(gemState.gemini.model, 'gemini-helium')
     assert(!JSON.stringify(gemState).includes('AIzaSettingsGeminiTest99'))
     assert.equal(await $('apiKey').inputValue(), '')
     assert.match(await $('notice').innerText(), /generativelanguage\.googleapis\.com/)
@@ -518,7 +649,10 @@ try {
   }
   await $('closeSettings').click()
   await $('home').click()
-  await $('welcomeDesktop').click()
+  if (mac) {
+    await $('launchBack').click()
+    await $('macModels').click()
+  } else await $('welcomeDesktop').click()
   // Test inline Custom Endpoint panel: changing endpoint clears key immediately, and More opens Settings proxy.
   await $('launchCustom').click()
   assert(await $('launchCustomPanel').isVisible())
@@ -597,6 +731,7 @@ try {
   await $('closeSettings').click()
   // When already connected, clicking any of the 4 intents enters switch mode; cancelling keeps original connection intact.
   assert(await $('launchConnected').isVisible())
+  if (mac) await $('launchSwitchConnection').click()
   for (const [id, panelId] of [
     ['launchApiKey', 'launchCredentials'],
     ['launchLocal', 'launchLocalPanel'],
@@ -612,15 +747,16 @@ try {
   assert.equal((await boot()).defaultVisionSlot, 'chat')
   assert.deepEqual(errors, [])
   await app.close()
-  app = await launch({ ...process.env, DEEPSEEK_API_KEY: 'local-return-only', GEMINI_API_KEY: 'mock-live-key' })
+  app = await launch({ DEEPSEEK_API_KEY: 'local-return-only', GEMINI_API_KEY: 'mock-live-key' })
   const panel = await app.firstWindow()
-  await panel.waitForSelector('body.standby[data-ready=yes] #quickCommand')
+  await panel.waitForSelector(mac ? '#macText' : 'body.standby[data-ready=yes] #quickCommand')
   const state = await panel.evaluate(() => window.sky.call('boot'))
   assert.equal(state.defaultVisionSlot, 'deepseek')
   assert.equal(state.settings.desktop, false)
   assert(await panel.locator('#welcome').isHidden())
-  await panel.locator('#launchBack').click()
-  await panel.locator('#welcome').waitFor()
+  await panel.locator(mac ? '#macMenu' : '#launchBack').click()
+  await panel.locator(mac ? '#macTools' : '#welcome').waitFor()
+  if (mac) assert(await panel.locator('#welcome').isHidden())
   assert.equal(await panel.evaluate(async () => (await window.sky.call('boot')).standby), false)
   if (process.platform === 'darwin') {
     // Hold the OS permission prompt open. No real device or network connection.
@@ -648,13 +784,12 @@ try {
   }
   await app.close()
   app = await launch({
-    ...process.env,
-    DEEPSEEK_API_KEY: '', OPENAI_API_KEY: '', AUTH_TOKEN: '', ANTHROPIC_API_KEY: '',
     GEMINI_API_KEY: 'AIzaMisplacedFixture', GEMINI_MODEL: 'models/AIzaMisplacedFixture',
-    CHAT_API_KEY: '', CHAT_BASE_URL: 'http://127.0.0.1:11434/v1', CHAT_MODEL: 'qwen3-vl:235b-cloud',
+    CHAT_BASE_URL: 'http://127.0.0.1:11434/v1', CHAT_MODEL: 'qwen3-vl:235b-cloud',
   })
   const cloud = await app.firstWindow()
-  await cloud.waitForSelector('body.standby[data-ready=yes] #quickCommand')
+  if (mac) await cloud.locator('#macModels').click()
+  else await cloud.waitForSelector('body.standby[data-ready=yes] #quickCommand')
   const bootState = await cloud.evaluate(() => window.sky.call('boot'))
   assert.equal(bootState.defaultVisionSlot, 'chat')
   assert(!JSON.stringify(bootState).includes('AIzaMisplacedFixture'))
@@ -662,7 +797,44 @@ try {
   await cloud.locator('#launchSettings').click()
   await cloud.locator('#settings').waitFor()
   assert.match(await cloud.locator('#notice').innerText(), /Ollama Cloud/)
-  console.log('Session-only setup, URL validation, model consent, secret isolation and restore passed')
+  await app.close()
+  app = await launch({
+    OPENAI_API_KEY: 'openai-fixture', GEMINI_API_KEY: 'gemini-fixture',
+    DASHSCOPE_API_KEY: 'qwen-fixture', DASHSCOPE_WORKSPACE_ID: 'ws-test',
+  })
+  const liveWindow = await app.firstWindow()
+  await liveWindow.waitForSelector('body[data-ready=yes]')
+  await app.evaluate(({ systemPreferences }) => {
+    if (process.platform === 'darwin') systemPreferences.askForMediaAccess = async () => true
+    globalThis.liveSockets = []
+    globalThis.WebSocket = class extends EventTarget {
+      readyState = 1
+      constructor() {
+        super()
+        globalThis.liveSockets.push(this)
+        setTimeout(() => this.dispatchEvent(new Event('open')), 0)
+      }
+      send(packet) {
+        const event = JSON.parse(packet)
+        if (!event.setup && event.type !== 'session.update') return
+        const data = JSON.stringify(event.setup ? { setupComplete: {} } : { type: 'session.updated' })
+        queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data })))
+      }
+      close() { this.readyState = 3 }
+    }
+  })
+  for (const provider of ['openai', 'gemini', 'qwen']) {
+    const status = await liveWindow.evaluate((provider) =>
+      window.sky.call('liveStart', { consent: true, provider, inputMode: 'text' }), provider)
+    assert.equal(status?.ready, true, status?.error)
+    assert.equal(status.provider, provider)
+    assert.equal(status.screenSharing, false)
+    assert.equal(status.micActive, provider !== 'qwen')
+    assert.equal(await app.evaluate(() => globalThis.liveSockets.filter(s => s.readyState === 1).length), 1)
+  }
+  await liveWindow.evaluate(() => window.sky.call('liveStop'))
+  assert(await app.evaluate(() => globalThis.liveSockets.every(s => s.readyState === 3)))
+  console.log('Setup, secret isolation, restore, cancelled probes and Live provider switching passed')
 } finally {
   await app?.close()
   await rm(profile, { force: true, recursive: true })

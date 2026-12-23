@@ -445,21 +445,38 @@ export class EchoGuard {
     return this.now() - this.lastStoppedAt < this.tailMs
   }
 
+  // Preserve the echo window at capture time. A slow final may arrive
+  // seconds after the narration has aged out of the live window.
+  snapshot() {
+    this.prune()
+    const recent = this.recent.slice()
+    return text => {
+      if (!this.isEcho(text, recent)) return false
+      // Substrings and word overlap can hide a veto or drop the first
+      // half of a command. They suppress submission, never authorize input.
+      const normalized = normalizeEchoUnits(text).join(' ')
+      if (recent.some(entry => entry.raw === normalized)) return true
+      return 'uncertain'
+    }
+  }
+
   // Returns true if an ASR transcript appears to be an acoustic echo of recent TTS output.
-  isEcho(transcript) {
+  isEcho(transcript, recent) {
     const trimmed = String(transcript || '').trim()
     if (!trimmed) return false
     // Explicit stop/pause/quiet commands must always be allowed to interrupt.
     if (BARGE_IN_STOP_RE.test(trimmed)) return false
-    const t = this.now()
-    this.prune(t)
-    if (!this.recent.length) return false
+    if (!recent) {
+      this.prune()
+      recent = this.recent
+    }
+    if (!recent.length) return false
 
     const heard = normalizeEchoUnits(trimmed)
     if (!heard.length) return false
     const normalized = heard.join(' ')
 
-    for (const entry of this.recent) {
+    for (const entry of recent) {
       // A whole cue can be a single word (e.g. "Done.") even after playback stops.
       if (entry.raw === normalized || (heard.length >= 2 && entry.raw.includes(normalized))) return true
       const spokenSet = new Set(entry.units)
@@ -469,7 +486,8 @@ export class EchoGuard {
       }
       const ratio = matched / heard.length
       if (heard.length >= 2 && ratio >= 0.72) return true
-      if (heard.length === 1 && this.speaking && ratio === 1) return true
+      // A delayed one-word fragment must not resume a paused task.
+      if (heard.length === 1 && (this.speaking || normalized === 'resume') && ratio === 1) return true
     }
     return false
   }

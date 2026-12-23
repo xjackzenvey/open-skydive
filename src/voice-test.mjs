@@ -1,8 +1,26 @@
 // The launch page checks a short phrase locally, outside the command session.
-export const testPhrase = { zh: '打开浏览器', en: 'open the browser' }
+// Never plans actions or injects desktop input.
+export const testPhrase = Object.freeze({
+  zh: '打开浏览器',
+  en: 'open the browser',
+  bn: 'নিচে স্ক্রোল করুন',
+  hi: 'नीचे स्क्रॉल करें',
+  pl: 'przewiń w dół',
+  auto: 'open the browser',
+})
+
+export function testPhraseFor(language = 'zh', uiEn = false) {
+  const code = String(language ?? '').trim().toLowerCase().split(/[-_]/)[0]
+  if (code === 'auto') return uiEn ? testPhrase.en : testPhrase.zh
+  if (Object.hasOwn(testPhrase, code)) return testPhrase[code]
+  return uiEn ? testPhrase.en : testPhrase.zh
+}
 
 export function normalizeTranscript(text) {
-  return String(text ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '')
+  return String(text ?? '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]/gu, '')
 }
 
 export function phraseMatch(text, phrase) {
@@ -40,11 +58,13 @@ export function createVoiceTest({ speech, audio, send, busy, allowMic, getConfig
           finish({ denied: true })
           return false
         }
+        const cfg = getConfig()
+        const timeoutMs = cfg?.pack === 'multilingual' ? 15000 : 12000
         speech.start({
-          ...getConfig(),
+          ...cfg,
           onReady() {
             if (run !== current) return
-            current.timer = setTimeout(() => finish({ timeout: true }), 12000)
+            current.timer = setTimeout(() => finish({ timeout: true }), timeoutMs)
             send('voiceTest', { id, ready: true })
           },
           onError: () => finish({ error: true }),

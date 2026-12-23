@@ -150,7 +150,7 @@ test('every native planner sends an image to only the selected endpoint with its
     ['primary', 'https://proxy.invalid/v1/responses', 'key-proxy'],
     ['alternate', 'https://proxy.invalid/v1/responses', 'key-proxy'],
     ['deepseek', 'https://api.deepseek.com/chat/completions', 'key-deepseek'],
-    ['gemini', 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse', 'key-gemini'],
+    ['gemini', 'https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:streamGenerateContent?alt=sse', 'key-gemini'],
     ['chat', 'https://chat.invalid/v1/chat/completions', 'key-chat'],
     ['anthropic', 'https://api.anthropic.com/v1/messages', 'key-anthropic'],
     ['valen', 'https://valen.invalid/v1/decisions', 'key-valen'],
@@ -539,7 +539,7 @@ test('executionSettings unifies askPolicy (smart default, always/turbo explicit,
     'smart',
   )
 
-  // Dual supports always and smart; turbo steps down to smart on dual.
+  // Dual supports always, smart, and session-only turbo.
   const dualSmart = executionSettings(
     { desktop: true, mode: 'vision', modelSlot: 'primary', brain: 'dual', askPolicy: 'smart' },
     visionCfg,
@@ -554,8 +554,11 @@ test('executionSettings unifies askPolicy (smart default, always/turbo explicit,
     false,
     true,
   )
-  assert.equal(dualTurbo.askPolicy, 'smart')
-  assert.equal(dualTurbo.turbo, false)
+  assert.equal(dualTurbo.askPolicy, 'turbo')
+  assert.equal(dualTurbo.turbo, true)
+  assert.equal(dualTurbo.turboAutoSend, true)
+  assert.equal(dualTurbo.fastDecision, true)
+  assert.equal(dualTurbo.countdown, false)
 
   // Unknown askPolicy fails closed.
   assert.throws(
@@ -564,28 +567,40 @@ test('executionSettings unifies askPolicy (smart default, always/turbo explicit,
   )
 })
 
-test('executionSettings enables turbo only on single-brain desktop vision and clears it on dual, guide, local, or canvas', () => {
+test('executionSettings enables turbo on single and dual desktop vision and clears it on guide, local, dryRun, or canvas', () => {
   const visionCfg = loadConfig('/missing', { OPENAI_API_KEY: 'key-openai', SKYDIVE_MODEL: 'gpt-6.1-terra' })
   assert.equal(executionSettings({ desktop: true, mode: 'vision', modelSlot: 'primary' }, visionCfg).turbo, false)
   for (const opts of [
     { desktop: true, mode: 'vision', modelSlot: 'primary', brain: 'single', askPolicy: 'turbo', countdown: true },
     { desktop: true, mode: 'vision', modelSlot: 'primary', brain: 'single', autoOrdinary: true, turbo: true, continuous: true, countdown: true },
+    { desktop: true, mode: 'vision', modelSlot: 'primary', brain: 'dual', askPolicy: 'turbo', countdown: true },
   ]) {
-    const enabled = executionSettings(opts, visionCfg)
+    const enabled = executionSettings(opts, visionCfg, false, opts.brain === 'dual')
     assert.equal(enabled.askPolicy, 'turbo')
     assert.equal(enabled.turbo, true)
     const send = { name: 'key', key: 'enter', messageReview: { recipient: 'Alex', text: 'Hello' } }
-    assert.equal(evaluateApproval(send, enabled, { focus: 'chat' }).autoAllowed, opts.askPolicy === 'turbo')
+    const ctx = opts.brain === 'dual' ? { focus: 'chat', risk: 'low' } : { focus: 'chat' }
+    assert.equal(evaluateApproval(send, enabled, ctx).autoAllowed, opts.askPolicy === 'turbo')
     assert.equal(enabled.autoOrdinary, false)
     assert.equal(enabled.countdown, false)
   }
   for (const opts of [
     { desktop: false, mode: 'vision', modelSlot: 'primary', askPolicy: 'turbo' },
     { desktop: true, mode: 'local', askPolicy: 'turbo' },
-    { desktop: true, mode: 'vision', modelSlot: 'primary', brain: 'dual', askPolicy: 'turbo' },
     { desktop: true, mode: 'vision', modelSlot: 'primary', guide: true, askPolicy: 'turbo' },
+    { desktop: true, mode: 'vision', modelSlot: 'primary', brain: 'dual', askPolicy: 'turbo' },
+    { desktop: true, mode: 'vision', modelSlot: 'primary', brain: 'dual', dryRun: true, askPolicy: 'turbo' },
   ]) {
     const res = executionSettings(opts, visionCfg)
     assert.equal(res.turbo, false, JSON.stringify(opts))
   }
+})
+
+test('executionSettings enables reviseGoal in both Single and Dual desktop vision', () => {
+  const visionCfg = loadConfig('/missing', { OPENAI_API_KEY: 'key-openai', SKYDIVE_MODEL: 'gpt-6.1-terra' })
+  assert.equal(executionSettings({ desktop: true, mode: 'vision', modelSlot: 'primary', brain: 'single' }, visionCfg).reviseGoal, true)
+  assert.equal(executionSettings({ desktop: true, mode: 'vision', modelSlot: 'primary', brain: 'dual' }, visionCfg).reviseGoal, true)
+  assert.equal(executionSettings({ desktop: true, mode: 'vision', modelSlot: 'primary', guide: true }, visionCfg).reviseGoal, false)
+  assert.equal(executionSettings({ desktop: true, mode: 'vision', modelSlot: 'primary', dryRun: true }, visionCfg).reviseGoal, false)
+  assert.equal(executionSettings({ desktop: true, mode: 'local' }, visionCfg).reviseGoal, false)
 })

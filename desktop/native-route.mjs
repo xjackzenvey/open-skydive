@@ -9,6 +9,7 @@ import { planDeepSeek } from './deepseek-vision.mjs'
 import { planCodex } from './codex-planner.mjs'
 import { voiceLabel } from './voice-intent.mjs'
 import { supportsFlow } from './voice-flow.mjs'
+import { sanitizeWalkthroughProposal } from './walkthrough.mjs'
 
 const planners = new Map([
   ['primary', infer],
@@ -56,6 +57,34 @@ export async function verifyScreenGoal(plan, { goal, config, activity }, { frame
   }
 }
 
+export async function inspectWalkthroughScreen(
+  plan,
+  { goal, config, activity, walkthrough, controls },
+  { frame, state },
+  signal,
+  { timeoutMs = 14000 } = {},
+) {
+  const limit = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+  const readTask = {
+    goal,
+    activity,
+    controls,
+    history: [],
+    memory: [],
+    rounds: 1,
+    voice: false,
+    walkthrough,
+    latestScreenText: state?.ocrRows,
+    config: { ...config, guide: true, speed: 'fast', incremental: false },
+  }
+  const raw = await plan(readTask, frame, limit)
+  limit.throwIfAborted()
+  return sanitizeWalkthroughProposal(raw, {
+    language: walkthrough?.language,
+    currentStep: walkthrough?.currentStep ?? null,
+  })
+}
+
 export function executionSettings(options, config, textVerifier = false, fastDecider = false, runtime) {
   if (options.mode === 'qwen-live') {
     if (!config.qwenLive || !options.desktop) throw Error('千问实时模式需要配置密钥并选择桌面')
@@ -78,12 +107,12 @@ export function executionSettings(options, config, textVerifier = false, fastDec
   if (desktop && displayId != null && region?.displayId != null && String(displayId) !== String(region.displayId)) {
     throw Error('所选工作区不属于当前显示器，请重新框选')
   }
-  const axPlatform = !dryRun && supportsAxTree(runtime)
+  const axPlatform = supportsAxTree(runtime)
   const localAx = axPlatform && desktop && options.localAx === true
-  const axEligible = axPlatform && desktop && native && !dual && AX_VISION_SLOTS.has(modelSlot)
+  const axEligible = axPlatform && desktop && native && !dual && !dryRun && AX_VISION_SLOTS.has(modelSlot)
   const axTree = axEligible && options.axTree === true
   const canSmart = desktop && vision && !options.guide && !dryRun
-  const canTurbo = canSmart && !dual
+  const canTurbo = canSmart && (!dual || fastDecision)
   const explicitPolicy = options.askPolicy != null
   const legacyApproval = !explicitPolicy && (options.taskReview === true || options.fastClicks === true)
   const resolvedPolicy = resolveAskPolicy(options, { canSmart, canTurbo, defaultPolicy: 'smart' })
@@ -97,6 +126,7 @@ export function executionSettings(options, config, textVerifier = false, fastDec
     displayId,
     region,
     moveTakeover: desktop && !dryRun && options.moveTakeover === true,
+    backgroundBrowser: options.backgroundBrowser === true,
     guide: !!options.guide,
     dryRun,
     quick: options.quick !== false,
@@ -109,7 +139,7 @@ export function executionSettings(options, config, textVerifier = false, fastDec
     axTree,
     askPolicy,
     verifyGoal: !!(options.verifyGoal && textVerifier && provider.textOnly && !options.guide && !dryRun),
-    reviseGoal: !!(vision && !options.guide && !dryRun && (provider.textOnly || fastDecision)),
+    reviseGoal: !!(vision && !options.guide && !dryRun),
     fastClicks: !dryRun && legacyApproval && desktop && (!dual || fastDecision) && options.fastClicks === true,
     taskReview: !dryRun && legacyApproval && desktop && vision && !options.guide && options.taskReview === true,
     autoOrdinary: canSmart && !dual && askPolicy === 'smart',

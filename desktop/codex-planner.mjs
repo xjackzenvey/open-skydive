@@ -1,9 +1,10 @@
 import { execFile as execFileCb, spawn as spawnChild } from 'node:child_process'
 import { chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
 import { promisify } from 'node:util'
 import { parseResult } from '../src/actions.mjs'
+import { isCodexEffort } from '../src/openai-models.mjs'
 import {
   cliEnvironment,
   codexAssetInfo,
@@ -39,6 +40,7 @@ export const ACTION_OUTPUT_SCHEMA = {
           'name', 'x', 'y', 'x2', 'y2', 'width', 'height', 'shape',
           'points', 'dx', 'dy', 'text', 'key', 'ms', 'color', 'label', 'corner',
           'target', 'observationId', 'expectedEffect', 'note', 'review', 'messageReview',
+          'verifiedStep', 'stepEvidence',
         ],
         properties: {
           name: {
@@ -67,6 +69,8 @@ export const ACTION_OUTPUT_SCHEMA = {
           target: { type: ['string', 'null'] },
           observationId: { type: ['string', 'null'] },
           expectedEffect: { type: ['string', 'null'] },
+          verifiedStep: { type: ['string', 'null'] },
+          stepEvidence: { type: ['string', 'null'] },
           note: { type: ['string', 'null'] },
           review: { type: ['string', 'null'] },
           messageReview: {
@@ -180,6 +184,8 @@ const OPTIONAL_EMPTY_STRING_FIELDS = new Set([
   'color',
   'label',
   'expectedEffect',
+  'verifiedStep',
+  'stepEvidence',
   'note',
   'review',
   'key',
@@ -199,6 +205,7 @@ const CODE_MESSAGES = Object.freeze({
   codexAccountUnavailable: '当前 Codex 账号或套餐不可用，请检查账号状态',
   codexQuota: 'Codex 账号已达到用量或频率限制，请稍后重试',
   codexNoVision: '所选 Codex 模型不支持图片输入，请更换支持视觉的模型',
+  codexEffort: '所选 Codex 模型不支持此推理强度，请在设置中重新选择。',
   codexIsolation: 'Codex CLI 的服务地址或只读隔离校验失败，已阻止连接',
   codexToolBlocked: 'Codex 规划会话尝试调用外部工具，已拦截并中止本轮规划',
   unavailableModel: '所选 Codex 模型不可用，请检查模型名称',
@@ -515,9 +522,20 @@ export class CodexAppServer {
     this.#cwd = cwd
     this.#killTimeoutMs = killTimeoutMs
     activeServers.add(this)
+    const childEnv = cliEnvironment(env, binary, platform)
+    // Pin CODEX_HOME to the real Codex profile, then point HOME at the empty cwd
+    // so Codex does not walk ~/.agents/skills (which can symlink into ~/Desktop).
+    if (platform !== 'win32' && cwd && childEnv.HOME) {
+      const realHome = childEnv.HOME
+      if (!childEnv.CODEX_HOME) childEnv.CODEX_HOME = posix.join(realHome, '.codex')
+      if (!childEnv.VOLTA_HOME && (String(binary).includes('.volta') || String(childEnv.PATH || '').includes('.volta'))) {
+        childEnv.VOLTA_HOME = posix.join(realHome, '.volta')
+      }
+      childEnv.HOME = cwd
+    }
     this.#child = spawn(binary, args, {
       cwd,
-      env: cliEnvironment(env, binary, platform),
+      env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     })
@@ -735,7 +753,7 @@ export function closeAllCodexServers() {
 
 async function openIsolatedServer({ binary, spawn = spawnChild, env = process.env, platform, signal, timeoutMs = 12000 } = {}) {
   const initParams = {
-    clientInfo: { name: 'open-skydive', title: 'Open Skydive', version: '0.6.2' },
+    clientInfo: { name: 'open-skydive', title: 'Open Skydive', version: '0.6.3' },
     capabilities: { experimentalApi: false },
   }
 
@@ -838,13 +856,20 @@ async function bootstrapCodexSession({
   }
 }
 
-function selectTargetModel(modelsData, requestedModel) {
+function reasoningEfforts(model) {
+  if (!Array.isArray(model.supportedReasoningEfforts)) return []
+  return model.supportedReasoningEfforts.map((option) => option?.reasoningEffort).filter(isCodexEffort)
+}
+
+function selectTargetModel(modelsData, requestedModel, effort) {
   const list = Array.isArray(modelsData) ? modelsData : []
   const wanted = typeof requestedModel === 'string' ? requestedModel.trim() : ''
   const entry = wanted
     ? list.find((m) => m?.id === wanted || m?.model === wanted) || null
     : list.find((m) => m?.isDefault && !m?.hidden) || list.find((m) => !m?.hidden) || list[0] || null
   if (!entry) return { found: false, model: wanted, supportsImage: null }
+  const efforts = reasoningEfforts(entry)
+  if (efforts.length && !efforts.includes(effort)) throw codedError('codexEffort')
   const modalities = Array.isArray(entry.inputModalities) ? entry.inputModalities : ['text', 'image']
   return { found: true, model: entry.model || entry.id, supportsImage: modalities.includes('image') }
 }
@@ -1093,7 +1118,8 @@ export function createCodexRuntime({
       ready = idle
       idle = null
       busy.add(ready.server)
-      const selected = selectTargetModel(ready.models, requestedModel)
+      const effort = provider?.effort || 'low'
+      const selected = selectTargetModel(ready.models, requestedModel, effort)
       if (requestedModel && !selected.found) throw codedError('unavailableModel')
       if (selected.supportsImage === false) throw codedError('codexNoVision')
 
@@ -1103,7 +1129,7 @@ export function createCodexRuntime({
 
       text = await runIsolatedTurn(ready.server, {
         model: selected.model || undefined,
-        effort: provider?.effort || 'low',
+        effort,
         baseInstructions,
         promptText: requestText(task),
         image,
@@ -1157,9 +1183,13 @@ export async function readCodexStatus(options = {}) {
         displayName: String(m.displayName || m.model || m.id || ''),
         isDefault: Boolean(m.isDefault),
         supportsImage: Array.isArray(m.inputModalities) ? m.inputModalities.includes('image') : true,
+        efforts: reasoningEfforts(m),
+        defaultEffort: isCodexEffort(m.defaultReasoningEffort) ? m.defaultReasoningEffort : undefined,
       }))
       .filter((m) => m.id)
-    const defaultModel = models.find((m) => m.isDefault)?.id || models[0]?.id || ''
+    // Match selectTargetModel when the CLI omits the default marker.
+    if (models.length && !models.some((m) => m.isDefault)) models[0].isDefault = true
+    const defaultModel = models.find((m) => m.isDefault)?.id || ''
     return {
       ok: session.loggedIn,
       code: session.loggedIn ? 'ready' : 'codexUnauthenticated',
@@ -1197,20 +1227,20 @@ export async function readCodexStatus(options = {}) {
 }
 
 // End-to-end probe for setup/probe.mjs: verifies CLI, isolation, login, image modality, and built-in image test.
-export async function probeCodex({ model = '', image, timeout = 30000, signal, ...options } = {}) {
+export async function probeCodex({ model = '', effort = 'low', image, timeout = 30000, signal, ...options } = {}) {
   const controller = new AbortController()
   const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
   const timer = setTimeout(() => controller.abort(codedError('timeout')), timeout)
   let session
   try {
     session = await bootstrapCodexSession({ ...options, signal: combined, timeoutMs: timeout, requireAuth: true })
-    const selected = selectTargetModel(session.models, model)
+    const selected = selectTargetModel(session.models, model, effort)
     if (model && !selected.found) return 'unavailableModel'
     if (selected.supportsImage === false) return 'codexNoVision'
 
     const reply = await runIsolatedTurn(session.server, {
       model: selected.model || undefined,
-      effort: 'low',
+      effort,
       baseInstructions: 'Inspect the attached image and answer strictly in JSON.',
       promptText: PROBE_PROMPT,
       image,

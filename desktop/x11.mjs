@@ -451,13 +451,40 @@ export function createX11WindowStackReader(koffiRef = null, env = process.env) {
   }
 }
 
-function x11Api() {
+export function openX11Focus() {
+  return x11Api(true)
+}
+
+function x11Api(focusOnly = false) {
   if (!process.env.DISPLAY || process.env.XDG_SESSION_TYPE === 'wayland') throw Error('桌面控制需要 X11 会话')
   const koffi = createRequire(import.meta.url)('koffi')
   const x = koffi.load('libX11.so.6')
-  const test = koffi.load('libXtst.so.6')
   const open = x.func('void *XOpenDisplay(const char *)')
   const close = x.func('int XCloseDisplay(void *)')
+  const rootWindow = x.func('unsigned long XDefaultRootWindow(void *)')
+  const getFocus = x.func('int XGetInputFocus(void *, _Out_ unsigned long *, _Out_ int *)')
+  const focus = (connection, windows) => ({
+    close: () => close(connection),
+    foreground() {
+      const id = [0]
+      getFocus(connection, id, [0])
+      return Number(id[0]) > 1 ? Number(id[0]) : null
+    },
+    focusPid: (id) => windows().focusPid(id),
+  })
+  function connect() {
+    const connection = open(null)
+    if (!connection) throw Error('无法连接 X11 显示器')
+    const root = rootWindow(connection)
+    let reader
+    const windows = () => (reader ??= windowReader(koffi, connection, root))
+    return { connection, root, windows }
+  }
+  if (focusOnly) {
+    const { connection, windows } = connect()
+    return focus(connection, windows)
+  }
+  const test = koffi.load('libXtst.so.6')
   const sync = x.func('int XSync(void *, int)')
   const symbol = x.func('unsigned long XStringToKeysym(const char *)')
   const code = x.func('unsigned char XKeysymToKeycode(void *, unsigned long)')
@@ -465,29 +492,17 @@ function x11Api() {
     'int XQueryPointer(void *, unsigned long, _Out_ unsigned long *, _Out_ unsigned long *, _Out_ int *, _Out_ int *, _Out_ int *, _Out_ int *, _Out_ unsigned int *)',
   )
   const keymap = x.func('int XQueryKeymap(void *, void *)')
-  const rootWindow = x.func('unsigned long XDefaultRootWindow(void *)')
-  const getFocus = x.func('int XGetInputFocus(void *, _Out_ unsigned long *, _Out_ int *)')
   const setFocus = x.func('int XSetInputFocus(void *, unsigned long, int, unsigned long)')
   const move = test.func('int XTestFakeMotionEvent(void *, int, int, int, unsigned long)')
   const button = test.func('int XTestFakeButtonEvent(void *, unsigned int, int, unsigned long)')
   const keyboard = test.func('int XTestFakeKeyEvent(void *, unsigned int, int, unsigned long)')
-  const connection = open(null)
-  if (!connection) throw Error('无法连接 X11 显示器')
-  const root = rootWindow(connection)
+  const { connection, root, windows } = connect()
   const flush = () => sync(connection, 0)
-  let reader
-  const windows = () => (reader ??= windowReader(koffi, connection, root))
   return {
-    close: () => close(connection),
+    ...focus(connection, windows),
     flush,
     scanCode: (name) => code(connection, symbol(keyNames[name] ?? name)),
-    foreground() {
-      const id = [0]
-      getFocus(connection, id, [0])
-      return Number(id[0])
-    },
     focusName: (id) => windows().focusName(id),
-    focusPid: (id) => windows().focusPid(id),
     windowRect: (id) => windows().windowRect(id),
     windowStack: () => windows().windowStack(),
     windowAt: (pos, id) => windows().windowAt(pos, id),
@@ -500,7 +515,8 @@ function x11Api() {
         px = [0],
         py = [0]
       pointer(connection, root, [0], [0], px, py, [0], [0], buttons)
-      return { x: px[0], y: py[0], buttons: (buttons[0] >> 8) & 31 }
+      const mask = buttons[0]
+      return { x: px[0], y: py[0], buttons: (mask >> 8) & 31, mask }
     },
     keymap() {
       const bits = Buffer.alloc(32)
@@ -717,17 +733,20 @@ export function openX11({ clipboard, screen }, display, api = x11Api()) {
     },
     sample() {
       if (closed) throw Error(inputError)
-      const { x, y, buttons } = api.pointer()
+      const { x, y, buttons, mask } = api.pointer()
       // Never return, retain or log typed keys. Only active input and Esc matter.
       const bits = api.keymap()
       const esc = keyDown(bits, escape)
       const dip = toDip({ x, y })
+      // X11 Button4Mask..Button7Mask (0x0800..0x4000) indicate physical scroll wheel ticks.
+      const wheel = typeof mask === 'number' ? Boolean(mask & 0x7800) : Boolean(buttons & 0x18)
       return {
         x: dip.x,
         y: dip.y,
         esc,
         typing: bits.some((v) => v !== 0),
         buttons,
+        ...(wheel ? { wheel: true } : {}),
       }
     },
     move(pos) {
@@ -759,7 +778,7 @@ export function openX11({ clipboard, screen }, display, api = x11Api()) {
       if (!foreground()) throw Error('无法确认目标窗口，已取消输入')
       sendKey(name)
     },
-    async type(text, signal, assertFocus) {
+    async type(text, signal, assertFocus, reportInputProgress) {
       available()
       const target = foreground()
       if (!target) throw Error('无法确认目标窗口，已取消输入')
@@ -776,7 +795,13 @@ export function openX11({ clipboard, screen }, display, api = x11Api()) {
         if (foreground() !== target) throw Error('无法确认目标窗口，已取消输入')
         // A new utterance can revoke approval even when the window hasn't changed.
         assertFocus?.()
-        sendKey('primary+v')
+        try {
+          sendKey('primary+v')
+        } catch (error) {
+          reportInputProgress?.({ dispatched: 0, uncertain: true })
+          throw error
+        }
+        reportInputProgress?.({ dispatched: 0, uncertain: true })
         await delay(170, signal)
       } finally {
         if ((await clipboard.readText()) === text) {

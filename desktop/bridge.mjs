@@ -166,7 +166,7 @@ export function verifyWindowsSddl(sddl, currentUserSid, resolveAdmin = localAdmi
   return { ok: true }
 }
 
-function defaultWindowsAcl() {
+export function defaultWindowsAcl() {
   return {
     getCurrentUserSid() {
       if (cachedWindowsSid) return cachedWindowsSid

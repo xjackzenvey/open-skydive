@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -24,6 +24,7 @@ import {
   createShortcutManager,
   detectGlobalPttCapability,
   loadShortcutPreferences,
+  saveShortcutPreferences,
 } from '../desktop/global-ptt.mjs'
 import { createMacKeyStateReader } from '../desktop/macos.mjs'
 import { createWindowsKeyStateReader } from '../desktop/windows.mjs'
@@ -842,4 +843,193 @@ test('importing global-ptt.mjs and platform readers does not eagerly load koffi 
   `
   const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' })
   assert.equal(out.trim(), 'ok')
+})
+
+test('normalizeShortcutConfig resolves cascading default conflicts across all platforms and active slots', () => {
+  for (const [platform, pttAlias] of [
+    ['darwin', 'Command+Shift+Space'],
+    ['win32', 'Control+Alt+Space'],
+    ['linux', 'Control+Shift+Space'],
+  ]) {
+    const defaults = defaultShortcuts(platform)
+
+    // 1. Resetting colliding globalPtt+voiceToggle to defaults must not collide with emergencyStop
+    //    holding globalPtt's default (or its platform-resolved alias).
+    for (const stopKey of [defaults.globalPtt, pttAlias]) {
+      const normalized = normalizeShortcutConfig(
+        {
+          globalPttEnabled: true,
+          shortcuts: {
+            globalPtt: 'Alt+Shift+Z',
+            voiceToggle: 'Alt+Shift+Z',
+            emergencyStop: stopKey,
+          },
+        },
+        { platform },
+      )
+      const check = validateShortcutMap(normalized.shortcuts, {
+        platform,
+        activeSlots: VISIBLE_SHORTCUT_SLOTS,
+        globalPttEnabled: true,
+      })
+      assert.equal(check.ok, true, `${platform} (${stopKey}) retained conflict: ${JSON.stringify(check.errors)}`)
+      assert.equal(normalized.shortcuts.globalPtt, defaults.globalPtt)
+      assert.equal(normalized.shortcuts.voiceToggle, defaults.voiceToggle)
+      assert.equal(normalized.shortcuts.emergencyStop, defaults.emergencyStop)
+    }
+
+    // 2. Resetting colliding globalPtt+emergencyStop must not leave emergencyStop colliding with voiceToggle.
+    const voiceCascade = normalizeShortcutConfig(
+      {
+        globalPttEnabled: true,
+        shortcuts: {
+          globalPtt: 'Alt+Shift+Z',
+          voiceToggle: defaults.emergencyStop,
+          emergencyStop: 'Alt+Shift+Z',
+        },
+      },
+      { platform },
+    )
+    assert.equal(
+      validateShortcutMap(voiceCascade.shortcuts, {
+        platform,
+        activeSlots: VISIBLE_SHORTCUT_SLOTS,
+        globalPttEnabled: true,
+      }).ok,
+      true,
+    )
+    assert.equal(voiceCascade.shortcuts.voiceToggle, defaults.voiceToggle)
+
+    // 3. Multi-hop 4-slot cascade when controlNumbers is active:
+    //    globalPtt/voiceToggle -> emergencyStop -> controlNumbers.
+    const fourSlot = normalizeShortcutConfig(
+      {
+        globalPttEnabled: true,
+        shortcuts: {
+          globalPtt: 'Alt+Shift+Z',
+          voiceToggle: 'Alt+Shift+Z',
+          emergencyStop: pttAlias,
+          controlNumbers: defaults.emergencyStop,
+        },
+      },
+      { platform, activeSlots: SHORTCUT_SLOTS },
+    )
+    assert.equal(
+      validateShortcutMap(fourSlot.shortcuts, {
+        platform,
+        activeSlots: SHORTCUT_SLOTS,
+        globalPttEnabled: true,
+      }).ok,
+      true,
+    )
+    assert.deepEqual(fourSlot.shortcuts, defaults)
+
+    // 4. Exhaustive check over default/alias/custom assignments guarantees conflict-free output.
+    const pool = [defaults.globalPtt, defaults.voiceToggle, defaults.emergencyStop, pttAlias, 'Alt+Shift+Z']
+    for (const globalPtt of pool) {
+      for (const voiceToggle of pool) {
+        for (const emergencyStop of pool) {
+          const res = normalizeShortcutConfig(
+            { globalPttEnabled: true, shortcuts: { globalPtt, voiceToggle, emergencyStop } },
+            { platform },
+          )
+          const verified = validateShortcutMap(res.shortcuts, {
+            platform,
+            activeSlots: VISIBLE_SHORTCUT_SLOTS,
+            globalPttEnabled: true,
+          })
+          assert.equal(
+            verified.ok,
+            true,
+            `${platform} failed for ${JSON.stringify({ globalPtt, voiceToggle, emergencyStop })}: ${JSON.stringify(res.shortcuts)}`,
+          )
+        }
+      }
+    }
+  }
+})
+
+test('createShortcutManager registers emergencyStop and controlNumbers cleanly from conflicting persisted shortcuts.json', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'open-skydive-shortcuts-cascade-'))
+  try {
+    const makeRegistry = () => {
+      const active = new Map()
+      return {
+        active,
+        globalShortcut: {
+          register(key, fn) {
+            const resolved = resolveAccelerator(key, 'darwin')
+            if (active.has(resolved)) return false
+            active.set(resolved, fn)
+            return true
+          },
+          unregister(key) {
+            active.delete(resolveAccelerator(key, 'darwin'))
+          },
+        },
+      }
+    }
+
+    // Cascading conflict in persisted shortcuts.json that previously left emergencyStop unregistered.
+    writeFileSync(
+      join(dir, 'shortcuts.json'),
+      JSON.stringify({
+        version: 1,
+        globalPttEnabled: true,
+        shortcuts: {
+          globalPtt: 'Alt+Shift+Z',
+          voiceToggle: 'Alt+Shift+Z',
+          emergencyStop: 'Command+Shift+Space',
+          controlNumbers: 'Alt+Shift+X',
+        },
+      }),
+    )
+
+    const reg = makeRegistry()
+    const mgr = createShortcutManager({
+      platform: 'darwin',
+      directory: dir,
+      controlNumbersEnabled: () => true,
+      globalShortcut: reg.globalShortcut,
+      handlers: {
+        globalPtt: () => {},
+        voiceToggle: () => {},
+        emergencyStop: () => {},
+        controlNumbers: () => {},
+      },
+    })
+
+    const st = mgr.status()
+    const defaults = defaultShortcuts('darwin')
+    assert.deepEqual(st.values, defaults)
+    assert.equal(st.registered.globalPtt, defaults.globalPtt)
+    assert.equal(st.registered.emergencyStop, defaults.emergencyStop)
+    assert.equal(st.registered.voiceToggle, defaults.voiceToggle)
+    assert.equal(st.registered.controlNumbers, defaults.controlNumbers)
+    assert.deepEqual(st.conflicts, {
+      globalPtt: false,
+      voiceToggle: false,
+      emergencyStop: false,
+      controlNumbers: false,
+    })
+    assert.equal(reg.active.size, 4)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('saving shortcuts repairs active conflicts but preserves an inactive control-number binding', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'open-skydive-slot-save-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const platform = 'darwin'
+  const defaults = defaultShortcuts(platform)
+  const prefs = {
+    globalPttEnabled: false,
+    shortcuts: { ...defaults, controlNumbers: 'Alt+Shift+Z', emergencyStop: 'Alt+Shift+Z' },
+  }
+  // Read back with the slot hidden, so a load-time repair cannot mask a broken save.
+  assert.equal(saveShortcutPreferences(dir, prefs, { platform }), true)
+  assert.deepEqual(loadShortcutPreferences(dir, { platform }), prefs)
+  assert.equal(saveShortcutPreferences(dir, prefs, { platform, activeSlots: SHORTCUT_SLOTS }), true)
+  assert.deepEqual(loadShortcutPreferences(dir, { platform }).shortcuts, defaults)
 })

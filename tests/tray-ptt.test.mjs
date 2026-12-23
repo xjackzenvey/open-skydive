@@ -972,3 +972,20 @@ test('buildTrayMenuTemplate includes localized show/hide, voice, emergency stop,
     ['trayEnabled', 'listenOnReveal'],
   )
 })
+
+test('PTT preserves a Mandarin correction boundary before a short replacement label', async () => {
+  const commits = []
+  const ptt = new PttSession({ onCommit: (text) => commits.push(text) })
+  for (const final of [true, false]) {
+    const id = ptt.begin()
+    ptt.onTranscript('点击日落，然后点击森林，不对', true)
+    ptt.onTranscript('收藏', final)
+    assert.equal(ptt.previewText(), '点击日落，然后点击森林，不对 收藏')
+    assert.equal((await ptt.commit(id)).text, '点击日落，然后点击收藏')
+  }
+  const id = ptt.begin()
+  ptt.onTranscript('点击日落，不对', true)
+  ptt.onTranscript('停止', true)
+  assert.equal((await ptt.commit(id)).reason, 'cancelled')
+  assert.deepEqual(commits, Array(2).fill('点击日落，然后点击收藏'))
+})

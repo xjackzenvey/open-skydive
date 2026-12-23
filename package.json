@@ -2,7 +2,7 @@
   "name": "open-skydive",
   "productName": "Open Skydive",
   "private": true,
-  "version": "0.6.2",
+  "version": "0.6.3",
   "license": "Apache-2.0",
   "description": "Steer a desktop with speech, text and live annotations.",
   "type": "module",
@@ -29,6 +29,8 @@
     "build:demo": "node tools/build-demo.mjs",
     "release:manifest": "node tools/release-manifest.mjs",
     "package:installer": "node tools/build-installers.mjs",
+    "package:mac:signed": "node tools/build-installers.mjs darwin-arm64 --sign",
+    "notarize:mac": "node tools/notarize-mac.mjs",
     "benchmark:streaming": "node tools/benchmark-streaming.mjs",
     "benchmark:x11": "node tools/benchmark-x11.mjs",
     "benchmark:speech": "node tools/benchmark-speech.mjs",
@@ -41,6 +43,8 @@
     "sherpa-onnx-node": "2.0.4"
   },
   "devDependencies": {
+    "@electron/get": "5.1.0",
+    "@electron/osx-sign": "2.7.2",
     "electron": "45.7.0",
     "esbuild": "0.28.2",
     "playwright-core": "1.66.0",

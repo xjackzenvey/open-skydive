@@ -32,6 +32,9 @@ test('exact one-step commands use local actions in English and Chinese', () => {
     ['清空标注', { name: 'clear' }],
     ['Scroll UP 1200 pixels', { name: 'scroll', dy: -1200 }],
     ['向下滚动', { name: 'scroll', dy: 380 }],
+    ['把页面往上翻。', { name: 'scroll', dy: -380 }],
+    ['把页面往上拉', { name: 'scroll', dy: -380 }],
+    ['往下翻一点', { name: 'scroll', dy: 200 }],
     ['向上滚动 250 像素！', { name: 'scroll', dy: -250 }],
     ['点击 0，1000', { name: 'click', x: 0, y: 1000 }],
     ['move 990, 45', { name: 'move', x: 990, y: 45 }],
@@ -44,6 +47,8 @@ test('free text, chained commands and other modes keep the selected planner', ()
     'do not scroll down',
     'scroll down if the menu is open',
     '不要点击 1,2',
+    '不要把页面往上翻',
+    '往上翻然后点开邮件',
     'click 12,13 then undo',
     '新建标签页；全选',
     'click Save',
@@ -218,7 +223,7 @@ test('takeover during a local click never replays it or sends it to the model on
   hold.resolve()
   await pending
   await session.resume()
-  assert.equal(session.state.phase, 'idle')
+  assert.equal(session.state.phase, 'paused')
   assert.equal(clicks, 1)
   assert.deepEqual(plans, [])
 })
@@ -390,7 +395,7 @@ test('interrupted find shortcut cannot resume typing into an uncertain field', a
   hold.resolve()
   await job
   await session.resume()
-  assert.equal(session.state.phase, 'idle')
+  assert.equal(session.state.phase, 'paused')
   assert.deepEqual(sent, [findKey])
   assert.deepEqual(plans, [])
 })

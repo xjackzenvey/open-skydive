@@ -1,4 +1,5 @@
 // Usage: node tools/build-installers.mjs darwin-arm64|win32-x64|linux-x64 electron.zip [--check] [--with-voice <archive-or-dir>]
+// Signed Mac: npm run package:mac:signed [-- --with-voice <archive-or-dir>]
 import { execFileSync } from 'node:child_process'
 import {
   accessSync,
@@ -9,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -25,11 +27,14 @@ import { root, manifest, sha256, stageApp, verifyElectron } from './stage-app.mj
 export function parseBuildArgs(argv = []) {
   const positional = []
   let check = false
+  let sign = false
   let withVoice = null
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--check') {
       check = true
+    } else if (arg === '--sign') {
+      sign = true
     } else if (arg === '--with-voice' || arg.startsWith('--with-voice=')) {
       const value = arg.includes('=') ? arg.slice('--with-voice='.length) : argv[++i]
       if (!value || value.startsWith('--')) throw Error('Missing value for --with-voice')
@@ -43,25 +48,50 @@ export function parseBuildArgs(argv = []) {
   const [target, input, extra] = positional
   const mac = target === 'darwin-arm64'
   const win = target === 'win32-x64'
-  if ((!mac && !win && target !== 'linux-x64') || !input || extra) {
+  if (sign && !mac) throw Error('--sign requires darwin-arm64')
+  if ((!mac && !win && target !== 'linux-x64') || (!input && !sign) || extra) {
     throw Error(
       'Expected darwin-arm64, win32-x64 or linux-x64 and a path to the official Electron ZIP [--check] [--with-voice <archive-or-dir>]',
     )
   }
-  return { target, input, check, withVoice }
+  return { target, input, check, withVoice, sign }
+}
+
+async function macRuntime() {
+  const { downloadArtifact } = await import('@electron/get')
+  return downloadArtifact({
+    version: manifest.devDependencies.electron,
+    artifactName: 'electron',
+    platform: 'darwin',
+    arch: 'arm64',
+    checksums: JSON.parse(readFileSync(join(root, 'node_modules/electron/checksums.json'))),
+  })
+}
+
+function developerIdentities() {
+  const list = execFileSync('security', ['find-identity', '-v'], { encoding: 'utf8' })
+  const apps = [...list.matchAll(/"(Developer ID Application: [^"]+)"/g)]
+  if (apps.length !== 1)
+    throw Error('Expected one Developer ID Application identity in the keychain, found ' + apps.length)
+  const application = apps[0][1]
+  const installer = application.replace('Application:', 'Installer:')
+  if (!list.includes('"' + installer + '"'))
+    throw Error('Missing matching Developer ID Installer identity in the keychain')
+  return { application, installer }
 }
 
 async function runCli() {
-  const { target, input, check, withVoice } = parseBuildArgs(process.argv.slice(2))
+  const { target, input, check, withVoice, sign: signedMac } = parseBuildArgs(process.argv.slice(2))
   const mac = target === 'darwin-arm64'
   const win = target === 'win32-x64'
   if (mac ? process.platform !== 'darwin' : process.platform !== 'linux')
     throw Error('Run Mac builds on macOS and Windows/Linux builds on Linux')
-  const zip = resolve(input)
+  const identities = signedMac && developerIdentities()
+  const zip = input ? resolve(input) : await macRuntime()
   const { version } = manifest
   const base = 'Open-Skydive-' + version
   const icon = join(root, 'assets', mac ? 'icon.icns' : win ? 'icon.ico' : 'icon.png')
-  const out = join(root, 'out')
+  const out = join(root, 'out', signedMac ? 'signed' : '')
   const id = 'org.valenteam.open-skydive'
   const exec = (binary, args, options = {}) => execFileSync(binary, args, { stdio: 'inherit', ...options })
   const write = (file, contents, mode = 0o644) => {
@@ -166,6 +196,7 @@ async function runCli() {
       CFBundleShortVersionString: version,
       CFBundleVersion: version,
       NSMicrophoneUsageDescription: 'Transcribe your spoken instructions when you turn on the microphone.',
+      NSScreenCaptureUsageDescription: 'Open Skydive looks at your screen to help you use your Mac.',
     }))
       exec('plutil', ['-replace', k, '-string', v, plist])
     for (const key of [
@@ -188,10 +219,31 @@ async function runCli() {
       ].join('\n'),
       0o755,
     )
-    // Sign nested native modules before the outer app. No developer identity or notarization is assumed.
-    const sign = ['--force', '--timestamp=none', '--sign', '-']
-    for (const file of files) if (/\.(node|dylib)$/.test(file)) exec('codesign', [...sign, join(app, file)])
-    exec('codesign', [...sign, '--deep', bundle])
+    if (signedMac) {
+      const { sign } = await import('@electron/osx-sign')
+      const jit = 'com.apple.security.cs.allow-jit'
+      await sign({
+        app: bundle,
+        identity: identities.application,
+        platform: 'darwin',
+        preAutoEntitlements: false,
+        preEmbedProvisioningProfile: false,
+        ignore: [/\.(pak|dat|nib|icns|png|bin)$/],
+        optionsForFile: (file) => ({
+          hardenedRuntime: true,
+          entitlements:
+            file === bundle
+              ? [jit, 'com.apple.security.device.audio-input']
+              : file.endsWith('.app')
+                ? [jit]
+                : [],
+        }),
+      })
+    } else {
+      const sign = ['--force', '--timestamp=none', '--sign', '-']
+      for (const file of files) if (/\.(node|dylib)$/.test(file)) exec('codesign', [...sign, join(app, file)])
+      exec('codesign', [...sign, '--deep', bundle])
+    }
     exec('codesign', ['--verify', '--strict', '--deep', bundle])
     smoke(join(contents, 'MacOS/Electron'), app, resources)
     const pkg = base + '-mac-arm64.pkg'
@@ -209,10 +261,12 @@ async function runCli() {
       version,
       '--install-location',
       '/Applications',
+      ...(signedMac ? ['--sign', identities.installer, '--timestamp'] : []),
       join(dir, pkg),
     ])
+    if (signedMac) exec('pkgutil', ['--check-signature', join(dir, pkg)])
     await deliver(join(dir, pkg), pkg)
-    if (process.env.SKYDIVE_SKIP_DMG === '1') return
+    if (!signedMac && process.env.SKYDIVE_SKIP_DMG === '1') return
     const dmg = base + '-mac-arm64.dmg'
     symlinkSync('/Applications', join(payload, 'Applications'))
     try {
@@ -230,8 +284,13 @@ async function runCli() {
       ])
       exec('hdiutil', ['verify', join(dir, dmg)])
     } catch (e) {
+      if (signedMac) throw e
       console.warn('PKG built. Optional DMG unavailable: ' + e.message)
       return
+    }
+    if (signedMac) {
+      exec('codesign', ['--sign', identities.application, '--timestamp', join(dir, dmg)])
+      exec('codesign', ['--verify', '--strict', join(dir, dmg)])
     }
     await deliver(join(dir, dmg), dmg)
   }

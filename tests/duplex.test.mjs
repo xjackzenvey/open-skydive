@@ -557,3 +557,34 @@ test('SpeechTurns triggers barge-in on onset/speech and drops echoed TTS transcr
   assert.ok(events.includes('bargeIn:speech'))
   assert.ok(events.includes('submit:圈出收藏按钮'))
 })
+
+test('discarding an echo restores the watchdog for an earlier pending final', async (t) => {
+  for (const stalls of [true, false]) {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const verdict = Promise.withResolvers()
+    const { session, turns, clicks, run, approve } = await reviewing(() => verdict.promise)
+    turns.isEcho = (text) => text === 'echo'
+    assert.ok(reserve(turns, session))
+    turns.local('someone speaking', true)
+    approve()
+    await flush()
+    t.mock.timers.tick(2500)
+    assert.ok(reserve(turns, session))
+    t.mock.timers.tick(1000)
+    turns.local('echo', true)
+    await flush()
+    t.mock.timers.tick(2999)
+    assert.ok(session.voiceHold)
+    assert.deepEqual(clicks, [])
+    if (stalls) {
+      t.mock.timers.tick(1)
+      assert.equal(session.voiceHold, null)
+    }
+    t.mock.timers.reset()
+    verdict.resolve('background')
+    await run
+    assert.equal(session.state.phase, stalls ? 'paused' : 'done')
+    assert.deepEqual(clicks, stalls ? [] : ['click'])
+    assert.equal(session.voiceHold, null)
+  }
+})
