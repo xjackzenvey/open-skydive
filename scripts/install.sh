@@ -1,6 +1,6 @@
 #!/bin/sh
 # One-line installer for Open Skydive on macOS (Apple silicon) and Linux (x64).
-# Verifies the SHA-256 digest before mounting, extracting or clearing quarantine.
+# Verifies the SHA-256 digest before mounting or extracting.
 set -eu
 
 REPO="${SKYDIVE_REPO:-Valen-Team/open-skydive}"
@@ -350,9 +350,6 @@ if [ "$OS" = "Darwin" ]; then
   ditto "$SRC_APP" "$STAGED_APP"
   hdiutil detach "$MOUNT_DIR" -quiet >/dev/null 2>&1 || true
   MOUNT_DIR=""
-  if command -v xattr >/dev/null 2>&1; then
-    xattr -dr com.apple.quarantine "$STAGED_APP" 2>/dev/null || true
-  fi
   codesign --verify --strict --deep "$STAGED_APP"
   if [ -d "$DEST_APP" ]; then
     mv "$DEST_APP" "$BACKUP_APP"

@@ -1,6 +1,6 @@
 cask "open-skydive" do
-  version "0.6.2"
-  sha256 "4a14410b1a5a4dc388afd0d1012c9a523978ef103f8dc26eabc88997f73c3c74"
+  version "0.6.4"
+  sha256 "95dd198da3f94925ba51d945c61cd8297b2d9f2562bd92469f5246ba1b2aac11"
 
   url "https://github.com/Valen-Team/open-skydive/releases/download/v#{version}/Open-Skydive-#{version}-mac-arm64.dmg"
   name "Open Skydive"
@@ -11,11 +11,6 @@ cask "open-skydive" do
   depends_on macos: ">= :sonoma"
 
   app "Open Skydive.app"
-
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-dr", "com.apple.quarantine", "#{appdir}/Open Skydive.app"]
-  end
 
   zap trash: [
     "~/Library/Application Support/open-skydive",

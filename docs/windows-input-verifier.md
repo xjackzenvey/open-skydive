@@ -1,5 +1,7 @@
 # Recovering interrupted typing on Windows
 
+[中文指南](windows-input-verifier.zh-CN.md)
+
 When you approve a single desktop text entry, you can also allow Open Skydive to verify that field locally if typing is interrupted. The checkbox starts unchecked for every request. The original approval still permits typing if the field cannot be verified. Verification is unavailable for grouped approvals, sensitive drafts, guided or simulated input, live sessions, external actions and workflow replay.
 
 ## What Resume does

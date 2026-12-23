@@ -30,13 +30,15 @@
 
 选择显示器或框选工作区。可以先试试让 Open Skydive 在浏览器中找到一条笔记，再起草回复。
 
-1. **说话或打字。** `134 MB` Apache-2.0 Sherpa-ONNX Zipformer 语音包在本机离线转写中英文（v0.6.3 默认安装包直接内置）。另提供可选 `198 MB` MIT Whisper Base + Silero VAD 多语言离线语音包，支持孟加拉语（`বাংলা`）、印地语（`हिन्दी`）及多语自动识别（`#145`）。打字无需任何语音包。[Gemini Live](#connections) 与可选的 **OpenAI Realtime** 是单独开启的云端实时语音功能。
+1. **说话或打字。** `134 MB` Apache-2.0 Sherpa-ONNX Zipformer 语音包在本机离线转写中英文（从 v0.6.3 起内置于正式安装包）。另提供可选 `198 MB` MIT Whisper Base + Silero VAD 多语言离线语音包，支持孟加拉语（`বাংলা`）、印地语（`हिन्दी`）、波兰语听写（`pl`）及多语自动识别（`#145`）。打字无需任何语音包。[Gemini Live](#connections)、**OpenAI Realtime** 与 [Qwen Live](#qwen-live) 是单独开启的云端实时语音功能。
 2. **查看蓝色指针。** 规划时，透明叠加层上的蓝色指针会标出目标，你仍能使用鼠标。在 macOS、Windows 和 X11 上，点击时会短暂移动系统光标，只有在你未接管时才会归位。支持在真实桌面先零输入预演一次可逆滚动再按需检查控制权限，并支持离线 **控件编号**（`1`–`48`，`CommandOrControl+Shift+G`）与 **只标注，不操作** 多步教学（`#148`）。
 3. **核对目标。** 选择**智能审批**后，经核验的低风险操作可以自动执行。**双脑**模式下，自动点击还需复核方在无标记截图上独立定位到同一目标，并判定为低风险。点击通过后，输入文字仍需单独核验。智能审批和每次询问都会在发送消息前请你确认。单脑模式和已启用快脑风险复核的双脑模式均可为本次会话开启 [Turbo](docs/getting-started.zh-CN.md#approval)，让文字指令自动发送普通单行消息。删除、支付、发布、授权、语音发送及保存工作流中的发送步骤仍强制确认。
 4. **停止或接管。** 按一次 **Esc** 中断任务并停止收音和播报，一秒内按两次 **Esc** 退出桌面控制。开启**移动鼠标即接管**后，规划期间也可以移动鼠标中断任务。另提供默认关闭的**全局按住说话**（macOS / Linux X11 默认 `CommandOrControl+Shift+Space`，Windows 默认 `CommandOrControl+Alt+Space`），不抢当前窗口焦点，按 `Esc`、锁屏、休眠或满 60 秒自动取消。
+5. **暂停后继续。** 实时任务暂停时可以先追问，再根据最新画面确认下一步。在支持的 Windows 输入框中，还可先在本机核对输入进度，确认后只补写缺少的文字。[查看操作步骤](docs/getting-started.zh-CN.md#recovery)。
 
 ## News · 版本动态
 
+- **[v0.6.4](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.4)** · 2026-12-23 — 实时任务暂停后可先追问，继续前重新查看屏幕并确认下一步。新增 Qwen Live，改进 Windows 输入中断恢复和快捷键冲突处理。Mac 安装包已签名并经 Apple 公证，Windows 安装包仍未签名。
 - **[v0.6.3](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.3)** · 2026-12-20　发行版安装包直接内置 134 MB 中英离线语音包；全新 macOS 首次引导、原生权限弹窗与按项重新授权；支持免 Key 桌面滚动预演、全局按住说话、跨平台本地控件读取（macOS AX / Windows UIA / Linux AT-SPI）、1–48 离线控件编号、西班牙语界面、可选多语言 Whisper 语音包、OpenAI Realtime、逐步教学、保存工作流、实验性后台检索与 NVIDIA NIM 预设；Gemini 默认升级为 `gemini-helium`（提供 4 档预设并启用 `LOW`/`MINIMAL` 推理档），OpenAI 官方预设默认启用 `low` 推理档。
 - **[v0.6.2](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.2)** · 2026-12-19　可选择副屏或框选工作区，用蓝色指针核对目标，并选择三档审批。新增本机模型发现、Codex CLI、Gemini Vision 和可选的 Gemini Live。
 - **[v0.6.1](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.1)** · 2026-12-18　点「一键体验」即可离线试用。首页可下载语音包、检测麦克风或连接桌面。已配置用户直接进入悬浮控制栏。
@@ -49,17 +51,17 @@
 
 ## 下载安装
 
-安装 **Open Skydive 0.6.3** 即可使用离线练习画布或本地指令，无需 API 密钥。
+安装 **Open Skydive 0.6.4** 即可使用离线练习画布或本地指令，无需 API 密钥。
 
-| 平台 | v0.6.3 安装包 | 验证状态与说明 |
+| 平台 | v0.6.4 安装包 | 验证状态与说明 |
 | --- | --- | --- |
-| macOS · Apple 芯片 | [下载 DMG](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.3/Open-Skydive-0.6.3-mac-arm64.dmg) | 拖入「应用程序」后启动。未经 Apple 公证，如被拦截请看 [macOS 首次打开步骤](docs/packaging.md#macos-first-launch)。桌面控制需授予辅助功能与录屏权限。**单脑**视觉模式下可选择共享辅助功能（AX）控件信息。 |
-| Windows · x64 | [下载 EXE](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.3/Open-Skydive-0.6.3-windows-x64.exe) | 运行安装程序后从「开始」菜单打开。未签名安装包可能触发 SmartScreen 提示。目标窗口需为普通权限，原生输入已由自动化模拟事件测试覆盖。 |
-| Linux · x64（X11） | [下载 DEB](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.3/open-skydive_0.6.3_amd64.deb) | Linux 完整桌面控制的**已验证路径**（需 `libX11`、`libXtst`）。Release 同时提供便携 `.tar.gz`。 |
+| macOS · Apple 芯片 | [下载 DMG](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.4/Open-Skydive-0.6.4-mac-arm64.dmg) | DMG 和 PKG 均经 Developer ID 签名和 Apple 公证。请参阅 [macOS 首次打开步骤](docs/packaging.md#macos-first-launch)。桌面控制需授予辅助功能与录屏权限。**单脑**视觉模式下可选择共享辅助功能（AX）控件信息。 |
+| Windows · x64 | [下载 EXE](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.4/Open-Skydive-0.6.4-windows-x64.exe) | **此版本的 EXE 未签名。** Windows 可能提示风险或阻止安装。请先核对下方 SHA-256 校验和。目标窗口需为普通权限，原生输入已由自动化模拟事件测试覆盖。 |
+| Linux · x64（X11） | [下载 DEB](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.4/open-skydive_0.6.4_amd64.deb) | Linux 完整桌面控制的**已验证路径**（需 `libX11`、`libXtst`）。Release 同时提供便携 `.tar.gz`。 |
 
-[0.6.3 全部下载](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.3) · [SHA-256 校验和](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.3/SHA256SUMS.txt) · [代码签名策略](docs/packaging.md#code-signing-policy) · [隐私策略](#privacy) · [安装和排障](docs/packaging.md) · [历史版本](https://github.com/Valen-Team/open-skydive/releases)
+[0.6.4 全部下载](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.4) · [SHA-256 校验和](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.4/SHA256SUMS.txt) · [代码签名策略](docs/packaging.md#code-signing-policy) · [隐私策略](#privacy) · [安装和排障](docs/packaging.md) · [历史版本](https://github.com/Valen-Team/open-skydive/releases)
 
-终端安装命令默认获取最新发行版并校验 SHA-256。需要指定 v0.6.3 时，请使用上方下载链接。
+终端安装脚本会获取最新发行版并校验 SHA-256。Homebrew 按仓库配方中的版本安装，可能晚于 GitHub 发布。要安装 v0.6.4，请使用上方下载链接。
 
 ```sh
 # macOS（Apple 芯片）或 Linux（x64）
@@ -80,11 +82,11 @@ irm https://raw.githubusercontent.com/Valen-Team/open-skydive/main/scripts/insta
 
 ## 连接方式、隐私与操作边界
 
-使用本地语音识别时，麦克风音频留在本机。视觉请求可能包含截图、转写片段、指令和近期操作。开启 **Gemini Live** 后，麦克风音频会实时发往 Google。开启 **OpenAI Realtime** 后，音频会发往 OpenAI。两者都需要单独授权才能共享画面。应用在本机识别密钥前缀，遇到 `sk-` 等多个服务共用的前缀时，会请你在测试前确认接收方。
+使用本地语音识别时，麦克风音频留在本机。视觉请求可能包含截图、转写片段、指令和近期操作。开启 **Gemini Live** 后，麦克风音频会实时发往 Google。开启 **OpenAI Realtime** 后，音频会发往 OpenAI。[Qwen Live](#qwen-live) 会将文字或音频输入和工具结果发往阿里云百炼。三者都需要单独授权才能共享画面。应用在本机识别密钥前缀，遇到 `sk-` 等多个服务共用的前缀时，会请你在测试前确认接收方。
 
 | 连接方式 | 可用范围 | 所需条件 | 截图与音频发往哪里 | 双脑复核与费用说明 |
 | --- | --- | --- | --- | --- |
-| **离线画布 / 本地指令与免 Key 试用** | v0.6.3（内置 134 MB 中英语音包、免 Key 桌面试用、离线控件编号、可选 198 MB 多语言语音包） | 无需密钥（语音留在本机；多语言 `bn`/`hi`/`auto` 按需下载约 198 MB Whisper Base + Silero VAD） | 截图、本地控件读取与音频均留在本机 | 无远端请求；免费 |
+| **离线画布 / 本地指令与免 Key 试用** | v0.6.4（内置 134 MB 中英语音包、免 Key 桌面试用、离线控件编号、可选 198 MB 多语言语音包） | 无需密钥（语音留在本机；多语言 `bn`/`hi`/`pl`/`auto` 按需下载约 198 MB Whisper Base + Silero VAD） | 截图、本地控件读取与音频均留在本机 | 无远端请求；免费 |
 | **OpenAI** | v0.6.2+ | `OPENAI_API_KEY`（默认 `gpt-6.1-terra`；预设 `gpt-6-luna`、`gpt-6.2-sol`，默认 `low` 推理档） | 截图、指令、转写片段与近期操作发往 OpenAI，语音留在本机 | 开启双脑时默认把无标记工作区截图与转写发给 Valen（或自配 `SKYDIVE_DUAL_DECIDER`），API 按量计费 |
 | **OpenAI Realtime** | v0.6.3，默认关闭 | 官方 `OPENAI_API_KEY`（不支持代理网关或 ChatGPT 订阅登录），可选 `OPENAI_REALTIME_MODEL`（默认 `gpt-realtime`）、`OPENAI_REALTIME_VOICE`（默认 `alloy`） | 确认说明后实时麦克风音频发往 `wss://api.openai.com/v1/realtime`；共享画面需单独授权 | 通过 `AudioCoordinator` 与本机麦克风/PTT/TTS 严格互斥；桌面动作遵守审批与安全底线，API 按量计费 |
 | **DeepSeek** | v0.6.2+ | `DEEPSEEK_API_KEY`（默认 `deepseek-flash`） | 截图、指令、转写片段与近期操作发往 DeepSeek，音频留在本机。开启提前定位后，打开麦克风即发送一张截图 | 双脑同上，API 按量计费 |
@@ -118,7 +120,7 @@ irm https://raw.githubusercontent.com/Valen-Team/open-skydive/main/scripts/insta
 - **双脑复核。** 默认由托管的 Valen 4B 接收无标记截图和转写内容。可将 `SKYDIVE_DUAL_DECIDER` 设为 `planner`、`decisions` 或 `jev` 切换复核方。详见[决策服务](docs/performance.md#decision-providers)。
 - **窗口焦点。** 共享范围限制截图和指针目标。点击可能切换焦点，批准键盘输入前请核对焦点窗口。
 - **本机语音。** 预热只加载已安装的识别模型，不打开麦克风。离线语音播报默认关闭。使用外放时，播报期间暂停收音。戴耳机时可开启**耳机模式**，用说话打断播报。
-- **托盘和按住说话。** 两者默认关闭。隐藏到托盘会停止收音、抓屏、播报、Gemini Live 和桌面桥接访问。重新打开后，需再次授权共享画面才能开始新的桌面任务。
+- **托盘和按住说话。** 两者默认关闭。隐藏到托盘会停止收音、抓屏、播报、实时会话 和桌面桥接访问。重新打开后，需再次授权共享画面才能开始新的桌面任务。
 
 [隐私策略](https://valen-team.github.io/zh-Hans/open-skydive/start/models-and-privacy/#privacy-policy) · [图文上手与排障](docs/getting-started.zh-CN.md) · [环境变量清单](.env.example)
 

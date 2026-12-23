@@ -43,6 +43,7 @@ test('buildReleaseManifest generates latest.json, SHA256SUMS.txt and Homebrew ca
 
     const caskText = readFileSync(caskOut, 'utf8')
     assert.match(caskText, /version "0\.7\.0"/)
+    assert.doesNotMatch(caskText, /com\.apple\.quarantine/)
     assert.match(caskText, new RegExp(`sha256 "${hexSha('payload-darwin-arm64-dmg')}"`))
 
     const sums = readFileSync(join(dir, 'SHA256SUMS.txt'), 'utf8')

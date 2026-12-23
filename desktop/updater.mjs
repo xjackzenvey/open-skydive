@@ -649,9 +649,6 @@ export function createUpdater({
         execFileSyncImpl('ditto', [srcApp, stagedApp], { stdio: 'ignore' })
         execFileSyncImpl('hdiutil', ['detach', mountPoint, '-quiet'], { stdio: 'ignore' })
         mounted = false
-        try {
-          execFileSyncImpl('xattr', ['-dr', 'com.apple.quarantine', stagedApp], { stdio: 'ignore' })
-        } catch {}
         execFileSyncImpl('codesign', ['--verify', '--strict', '--deep', stagedApp], { stdio: 'ignore' })
       } catch (e) {
         if (mounted) {

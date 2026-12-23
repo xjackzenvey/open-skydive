@@ -35,6 +35,18 @@ Enabling `SKYDIVE_TEST_MODEL=1` for that test additionally sends the **entire vi
 
 <a id="single-model-voice-replay"></a>
 
+## Live interruption and Windows typing recovery
+
+From the project root, run the following checks without a provider key. The first group simulates live events and checks read-only questions, pause controls and Qwen Live. The second covers local field verification, interrupted sessions and the recovery dialog in Chromium.
+
+```sh
+node --test tests/live-follow-up.test.mjs tests/live-interruption.test.mjs tests/live-paused-ui.test.mjs tests/qwen-live.test.mjs
+node --test tests/recovery-editor.test.mjs tests/windows-input-verifier.test.mjs tests/ax-windows.test.mjs tests/session.test.mjs tests/voice-input-guard.test.mjs
+node tools/check-recovery-ui.mjs
+```
+
+These checks use simulated providers and controls. For native Windows checks on a disposable interactive desktop, see [UIA integration probes](windows-input-verifier.md#testing).
+
 ## Voice replay on the practice canvas
 
 The Electron test uses a temporary profile, a synthetic microphone, and the practice canvas only. Install the local speech pack and use FFmpeg with Flite. Leading silence gives the decoder time to warm up. The default planner is a local HTTP fixture. The baseline keeps the same audio, UI, and Fast speed.

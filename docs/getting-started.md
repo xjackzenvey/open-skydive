@@ -1,8 +1,8 @@
 # Your first session with Open Skydive
 
-[简体中文](getting-started.zh-CN.md) · [Download v0.6.2](../README.md#download) · [Run from source](../README.md#build) · [MCP setup](mcp.md)
+[简体中文](getting-started.zh-CN.md) · [Download v0.6.4](../README.md#download) · [Run from source](../README.md#build) · [MCP setup](mcp.md)
 
-> This guide covers [Open Skydive v0.6.2](../README.md#download) and highlights the upcoming **v0.6.3** and **v0.7.0** desktop additions where noted. Practice offline first, then choose which display or region to share.
+> This guide covers [Open Skydive v0.6.4](../README.md#download). Practice offline first, then choose which display or region to share.
 
 ## 1. Try the offline practice canvas (no key or permissions)
 
@@ -39,10 +39,10 @@ Use macOS, Windows or Linux X11 for this keyboard exercise. [Wayland](#linux) do
 
 With desktop control and local shortcuts enabled, a direct request such as `Open https://example.com in Edge` sends that address to the installed browser. Model-proposed clicks and typing still follow the approval settings.
 
-**Upcoming keyless desktop trial (v0.6.3) & offline control numbers (v0.7.0)**
+**Keyless desktop trial and offline control numbers**
 
 - **Keyless real-desktop trial (v0.6.3).** Choose **Try on your real desktop — no account** on Welcome. Step 1 (**Preview first: scroll down a little**) draws the blue virtual pointer, trajectory arrow and summary on the transparent overlay with zero OS mouse, keyboard, clipboard, external link or network activity and no Accessibility permission. Step 2 (**Run for real**) checks permissions and target window bounds only when you run one reversible scroll (with **Scroll back up (undo)** right beside it).
-- **Offline control numbers & by-name targeting (v0.7.0).** Enable **Allow local control reading (Accessibility)** (kept strictly separate from model AX sharing). Say `show numbers` or press `CommandOrControl+Shift+G` to number up to `48` visible interactive controls in reading order and click by number or by name offline. Duplicate names (for example two `Save` buttons in different panels) prompt disambiguation with parent-panel context. Foreground focus changes, scrolling, scope changes or pressing **Esc** invalidate numbers immediately, and targets adjacent to password fields always require confirmation.
+- **Offline control numbers & by-name targeting (v0.6.4).** Enable **Allow local control reading (Accessibility)** (kept strictly separate from model AX sharing). Say `show numbers` or press `CommandOrControl+Shift+G` to number up to `48` visible interactive controls in reading order and click by number or by name offline. Duplicate names (for example two `Save` buttons in different panels) prompt disambiguation with parent-panel context. Foreground focus changes, scrolling, scope changes or pressing **Esc** invalidate numbers immediately, and targets adjacent to password fields always require confirmation.
 
 ## 3. Connect a vision model and choose approval policy
 
@@ -60,8 +60,8 @@ Choose **Connect your desktop** on the welcome screen (from the practice canvas,
 - **Local models (Ollama / LM Studio):**
   - **Manual setup.** Start Ollama or LM Studio locally, enter the installed vision model ID, use the prefilled loopback URL and leave the key blank if unauthenticated.
   - **Discovery.** Click **Local models** (or **Connect local service** in v0.6.3) on Welcome to run a read-only probe of `127.0.0.1:11434` (Ollama) and `127.0.0.1:1234` (LM Studio). Discovery bypasses proxies, follows no redirects, and never downloads models or starts/stops local services. Click **Rescan** to refresh, then **Verify & use** to test image input. In **More settings → Model connection**, use **Scan local models**. For on-device processing, use a locally hosted model in **Single** and leave cloud features off. Remote **Dual** verification shares screenshots with the displayed verifier.
-- **ChatGPT / Codex account.** In v0.6.2, install the official Codex CLI, choose **Codex (local CLI)** and click **Sign in with Codex**. In **v0.6.3**, choose **Use ChatGPT account** to run user-triggered **Prepare official sign-in component** (downloads the pinned official Codex CLI release and verifies its SHA-256 without modifying system `PATH` or `~/.codex`) or **Import offline archive**, then **Sign in with ChatGPT** (**Reuse existing sign-in** is offered when already signed in). Testing sends a built-in blue-square image and short prompt to OpenAI. Planning sends screenshots and task context through `codex app-server` and uses your account quota. The read-only session disables external tools, MCP, web search and local history. Streaming previews and AX are unavailable. The platform check covered macOS with `codex-cli 0.172.0`. Windows and Linux still need verification.
-- **Custom endpoint.** The setup form requires a **Base URL**, **Model ID**, **API key** and **API protocol** (Responses `/v1/responses` or Chat Completions `/v1/chat/completions`). Use HTTPS for public hosts. Unencrypted HTTP is allowed only on localhost or a private IP. For a keyless local server, choose Ollama or LM Studio.
+- **ChatGPT / Codex account.** In v0.6.2, install the official Codex CLI, choose **Codex (local CLI)** and click **Sign in with Codex**. In **v0.6.3**, choose **Use ChatGPT account** to run user-triggered **Prepare official sign-in component** (downloads the pinned official Codex CLI release and verifies its SHA-256 without modifying system `PATH` or `~/.codex`) or **Import offline archive**, then **Sign in with ChatGPT** (**Reuse existing sign-in** is offered when already signed in). Testing sends a built-in blue-square image and short prompt to OpenAI. Planning sends screenshots and task context through `codex app-server` and uses your account quota. The read-only session disables external tools, MCP, web search and local history. Streaming previews and AX are unavailable. The platform check covered macOS with `codex-cli 0.172.0`. Windows and Linux still need verification. In **More settings → Model connection**, select your Codex model first, then choose a **Codex reasoning** level from the options available for that model.
+- **Custom endpoint.** Choose **Responses** (`/v1/responses`) or **Chat Completions** (`/v1/chat/completions`). Enter the base URL, exact model ID and API key. For a Chat Completions server on a loopback address such as `127.0.0.1`, you can leave the key blank in **More settings → Model connection**. Use HTTPS for public hosts. **Test connection** sends a built-in blue square and a fixed prompt to a vision endpoint to check image input and JSON output. It does not capture your desktop. In Responses, `deepseek-v4.1-flash` and its four-digit suffix variants use the OCR text path. For image input with those deployments, select Chat Completions if supported.
 
 Returning users with a configured model normally see the floating bar. Select **Home** to reopen Welcome. The optional [tray settings](#tray) control listening when you reveal the panel.
 
@@ -75,7 +75,7 @@ Keys entered in the app last until you quit by default. You can save a key if sy
 
 **What the model receives.** Vision tasks can send screenshots, commands, transcript fragments and recent actions. With DeepSeek early location enabled, opening the mic sends a screenshot before speech.
 
-On macOS, supported **Single** vision models offer **Share visible control metadata (Accessibility)** for the current session. This adds visible control names, parent context, roles, states and geometry. Filtering input values out of AX metadata does **not** hide visible text in screenshots. Crop sensitive information out before sharing. Changing scope, model or connection resets consent. Launch with `SKYDIVE_AX_TREE=0` to disable AX. Single supports streaming with AX. Dual does not support AX. In **v0.7.0**, **Allow local control reading (Accessibility)** is separated from model sharing so offline control numbers and local workflows never upload control trees unless model sharing is also enabled; read-only Windows UIA (`#144`) and Linux AT-SPI (`#146`) are added alongside macOS AX (physical Windows and Linux host verification remains pending).
+On macOS, supported **Single** vision models offer **Share visible control metadata (Accessibility)** for the current session. This adds visible control names, parent context, roles, states and geometry. Filtering input values out of AX metadata does **not** hide visible text in screenshots. Crop sensitive information out before sharing. Changing scope, model or connection resets consent. Launch with `SKYDIVE_AX_TREE=0` to disable AX. Single supports streaming with AX. Dual does not support AX. In **v0.6.4**, **Allow local control reading (Accessibility)** is separated from model sharing so offline control numbers and local workflows never upload control trees unless model sharing is also enabled; read-only Windows UIA (`#144`) and Linux AT-SPI (`#146`) are added alongside macOS AX (physical Windows and Linux host verification remains pending).
 
 <a id="approval"></a>
 
@@ -91,7 +91,7 @@ Choose **Approval** with a desktop vision model and **Guide only** turned off. A
 | **Smart (Recommended)** (`smart`) | Runs verified low-risk steps automatically. In Dual, an automatic click needs independent agreement on an unmarked screenshot and a low-risk verdict. Text entry needs its own verdict. A failed check cannot switch the click to Single. |
 | **Turbo (this session only)** (`turbo`) | Available in Single and in Dual with a fast risk verifier. For typed requests, Turbo can automate editing, navigation, non-sensitive drags and ordinary single-line chat sends. In Dual, each click, key press, text entry or drag needs its own low-risk verdict. Clicks also need an independent location match. To send by click or Enter, the proposed message must match the draft typed during the task. Changing scope, leaving desktop control or restarting clears Turbo. |
 
-Smart and Always ask before sending messages. **All three tiers** ask before sending by voice, sending via a saved workflow (v0.7.0), sending bulk messages or drafts containing secrets, deleting, paying, publishing, granting access, entering terminal commands, interacting with sensitive fields or protected regions, using dangerous shortcuts or entering multiline text.
+Smart and Always ask before sending messages. **All three tiers** ask before sending by voice, sending via a saved workflow (v0.6.4), sending bulk messages or drafts containing secrets, deleting, paying, publishing, granting access, entering terminal commands, interacting with sensitive fields or protected regions, using dangerous shortcuts or entering multiline text.
 
 **v0.6.1** has separate options for typed requests, including **Group keyboard approvals** and, in Single, **Auto-run routine steps**. AX clicks still require confirmation.
 
@@ -106,22 +106,38 @@ When goal checks are enabled, the app verifies favorite, unfavorite and reset ac
 
 </details>
 
-## 4. Speech, offline TTS, Live Voice, shortcuts and v0.7.0 workflows
+<a id="recovery"></a>
+
+### Pause, ask and continue
+
+1. During a live task, interrupt and ask “What did you just click?” The app answers without resuming the task.
+2. Check the goal and pending action in the floating bar. Choose **Continue**, **Revise** or **Stop**, or follow the voice prompt. If an action may have partially completed, inspect the screen before giving another instruction.
+3. When you continue, check the proposed action against the new screen observation. After a correction, confirm that the target matches your latest instruction.
+
+**Interrupted typing on Windows** uses a separate opt-in check outside live sessions. When approving a single text entry into a supported empty field, allow local verification. After a takeover, select **Resume**. If all the text is present, nothing is retyped. If only an exact prefix is present, review and approve the missing suffix. If the field has changed or cannot be verified, stop the task and check the text yourself. [Supported fields and limits](windows-input-verifier.md).
+
+## 4. Speech, offline TTS, Live Voice, shortcuts and v0.6.4 workflows
 
 ### Local offline speech packs (English, Mandarin & optional multilingual)
 
 In **v0.6.2**, choose **Set up speech → Download · 134 MB** from Welcome (SHA-256 verified before extraction). In **v0.6.3**, default installers bundle this `134 MB` Apache-2.0 Mandarin & English streaming Zipformer pack so offline voice works immediately without internet, and also support **Import archive** for a local `.tar.bz2`. **Test mic** checks the volume for six seconds. With the pack installed, click **Start test** and read the suggested phrase to see the local transcript. The test stops after 12 seconds, keeps audio on the device and runs no commands. Skip this step if you prefer typing.
 
-In **v0.7.0**, you can also download or import the optional **Multilingual · Whisper Base + VAD (198 MB · MIT)** pack (`#145`) under **Offline speech pack**, adding Bengali (`বাংলা`, `bn`), Hindi (`हिन्दी`, `hi`) and multilingual auto-detect (`auto`) while keeping all audio strictly on device. Unlike the default streaming `zh-en` Zipformer pack, this optional pack uses **VAD-segmented offline decoding** (`streaming: false`, no speculative streaming lookahead). As a compact `74M` model, Bengali (`bn`), Hindi (`hi`) and code-switched speech may output phonetic spelling variations or Latin romanization, whereas deterministic offline `bn`/`hi` shortcuts match Bengali and Devanagari Unicode script phrases; live-microphone WER and latency remain pending wider real-device verification.
+In **v0.6.4**, you can also download or import the optional **Multilingual · Whisper Base + VAD (198 MB · MIT)** pack (`#145`) under **Offline speech pack**, adding Bengali (`বাংলা`, `bn`), Hindi (`हिन्दी`, `hi`), Polish (`pl`) and multilingual auto-detect (`auto`) while keeping all audio strictly on device. Unlike the default streaming `zh-en` Zipformer pack, this optional pack uses **VAD-segmented offline decoding** (`streaming: false`, no speculative streaming lookahead). As a compact `74M` model, Bengali (`bn`), Hindi (`hi`) and code-switched speech may output phonetic spelling variations or Latin romanization, whereas deterministic offline `bn`/`hi` shortcuts match Bengali and Devanagari Unicode script phrases; live-microphone WER and latency remain pending wider real-device verification.
 
 - **Speech warmup.** Once a pack is installed, **Speech and action options → Preload local speech while ready** loads the recognizer without opening the mic. Turn it off there or launch with `SKYDIVE_SPEECH_WARMUP=0`.
 - **Local offline voice playback (off by default).** Enable this under **Speech and action options** for short completion, interruption and approval prompts. Speaker mode pauses mic input during playback. With headphones, enable **Headphone mode** to interrupt by speaking. **Esc** and **Stop speaking** also interrupt playback.
 
 ### Gemini Live & OpenAI Realtime (off by default)
 
-1. **Gemini Live (v0.6.2+):** Configure `GEMINI_API_KEY` (default `GEMINI_LIVE_MODEL=gemini-live-1`). Under **Live Voice**, review the disclosure and choose **Start Live Voice**. This continuously streams microphone audio to Google and may incur charges. Voice alone cannot send screen frames or act on the desktop.
-2. **OpenAI Realtime (v0.7.0):** Configure an official `OPENAI_API_KEY` (proxies and ChatGPT sign-in are excluded; optional `OPENAI_REALTIME_MODEL=gpt-realtime` and `OPENAI_REALTIME_VOICE=alloy`). Review the OpenAI Realtime disclosure before starting; audio connects directly to `wss://api.openai.com/v1/realtime` and is mutually exclusive with local mic, PTT and offline TTS via `AudioCoordinator`.
-3. To share images with either engine, enable desktop vision or Guide only, then separately approve **Share selected screen (allow verified actions)**. Check the selected display or crop first. Guide only blocks input. Actions in control mode still require session checks and follow the active approval and Dual settings. Choose **Stop Live Voice** to end the connection.
+1. **Gemini Live (v0.6.2+):** Configure `GEMINI_API_KEY` (default `GEMINI_LIVE_MODEL=gemini-live-1`). Under **Live Voice**, review the disclosure and choose **Connect**. This continuously streams microphone audio to Google and may incur charges. Voice alone cannot send screen frames or act on the desktop.
+2. **OpenAI Realtime (v0.6.4):** Configure an official `OPENAI_API_KEY` (proxies and ChatGPT sign-in are excluded; optional `OPENAI_REALTIME_MODEL=gpt-realtime` and `OPENAI_REALTIME_VOICE=alloy`). Review the OpenAI Realtime disclosure before starting; audio connects directly to `wss://api.openai.com/v1/realtime` and is mutually exclusive with local mic, PTT and offline TTS via `AudioCoordinator`.
+3. To share images with either engine, enable desktop vision or Guide only, then separately approve **Share selected screen (allow verified actions)**. Check the selected display or crop first. Guide only blocks input. Actions in control mode still require session checks and follow the active approval and Dual settings. Choose **Disconnect** to end the connection.
+
+### Qwen Live
+
+1. In a source checkout, set `DASHSCOPE_API_KEY` and `DASHSCOPE_WORKSPACE_ID` for your Beijing workspace in the project’s `.env` and restart. Keep the file private. See the [Qwen Live connection guide](../README.md#qwen-live) for endpoint options.
+2. For desktop control, select a display or region, choose **Qwen Live** as the input mode and apply. Use **Connect Live** to open the settings panel. Under **Input**, choose **Text**, **Microphone** or, on Windows, **Simulated voice**. Review the disclosure, then click **Connect**. Text and synthesized input leave the microphone off.
+3. Share the selected screen separately. Close settings without applying again, then give a command. Review each proposed interaction. Press **Esc** to end the session. After reconnecting, grant screen access again.
 
 <a id="tray"></a>
 
@@ -131,7 +147,7 @@ In **v0.7.0**, you can also download or import the optional **Multilingual · Wh
 - In **Speech and action options → Voice trigger**, choose **In-panel push-to-talk (PTT)**. Hold the panel mic button or focus it and hold **Space**. Release to submit. **Esc**, losing focus or disconnecting the mic cancels the utterance.
 - **Global push-to-talk & customizable shortcuts (v0.6.3):** Opt into **Enable global push-to-talk (no focus steal)** to speak from any app without switching focus (defaults: `CommandOrControl+Shift+Space` on macOS/Linux X11, `CommandOrControl+Alt+Space` on Windows; `Alt+Space` / `Alt+Shift+Space` toggle voice; `Alt+Shift+X` emergency stop; `CommandOrControl+Shift+G` control numbers). Single-key, Shift-only and system/clipboard shortcuts are rejected. `Esc`, screen lock, sleep or a 60-second timeout cancels automatically. On **Wayland**, global key-release is unavailable to background apps, so the app degrades to in-panel PTT or toggle listening.
 
-### Guided walkthroughs, saved workflows and experimental background browser (v0.7.0)
+### Guided walkthroughs, saved workflows and experimental background browser (v0.6.4)
 
 - **Guided walkthroughs (`#148`).** Turn on **Guide only** with a vision model. The overlay highlights one step at a time (**Read-only observation — never clicks or types**), waits for visible screen progress (**Your turn — waiting for visible change**), supports **Resume guide** after pausing, and stops on scope change.
 - **Saved workflows.** Click **Save as workflow** after finishing a task—or open **Workflows → Save last task**—to preview semantic steps with `{{param}}` placeholders. Review the text for sensitive details before saving or sharing. Use **Import JSON** or **Export all** to transfer workflows. Replays re-anchor controls semantically, prompt disambiguation on duplicate names, and still force confirmation on send/destructive steps even under **Turbo**.

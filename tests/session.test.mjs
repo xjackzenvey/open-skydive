@@ -14,6 +14,31 @@ test('explicit revision prefixes in all three panel languages keep the goal', ()
   assert.equal(goalCorrection('Modificar un archivo'), undefined)
 })
 
+test('goalCorrection tells corrections, empty corrections and new instructions apart', () => {
+  const cases = [
+    // Explicit corrections keep the new target and its constraints.
+    ['改口：选择进行中', '选择进行中'],
+    ['改口：选择“进行中”，不要提交', '选择“进行中”，不要提交'],
+    ['不对，选择进行中', '选择进行中'],
+    ['等等，不对，选择进行中，其他设置保持不变', '选择进行中，其他设置保持不变'],
+    ['Revise: select Active', 'select Active'],
+    ['Revise: select Active, do not submit', 'select Active, do not submit'],
+    ['Actually, select Active but leave the owner unchanged', 'select Active but leave the owner unchanged'],
+    // A correction with no replacement yet is empty, not undefined.
+    ['改口：', ''],
+    ['不对', ''],
+    ['Revise:', ''],
+    ['Actually', ''],
+    // Ordinary instructions are not corrections, even with a cue word inside.
+    ['选择进行中', undefined],
+    ['选择“不对”', undefined],
+    ['不对称布局', undefined],
+    ['Select Active', undefined],
+    ['Select the actual owner', undefined],
+  ]
+  for (const [text, expected] of cases) assert.equal(goalCorrection(text), expected, text)
+})
+
 const click = { name: 'click', x: 30, y: 40 }
 const done = { name: 'done', text: 'OK' }
 function harness(extra = {}, config = {}) {

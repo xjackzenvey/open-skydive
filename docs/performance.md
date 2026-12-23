@@ -2,13 +2,12 @@
 
 ## 30-task public benchmark
 
-Run the [suite](../tools/benchmark-suite.mjs) with Node 24 after `npm ci`. To compare two builds, use the same script on the same host. The release tag predates the script. This example extracts the tag into a temporary directory and uses the current dependencies because the two lockfiles are identical.
+Run the [suite](../tools/benchmark-suite.mjs) with Node 24 after `npm ci`. For a same-host comparison, install each version’s locked dependencies separately. The v0.6.2 tag predates the benchmark script, so copy the same script into the extracted baseline.
 
 ```sh
 baseline=$(mktemp -d)
-git diff --exit-code v0.6.2 HEAD -- package.json package-lock.json
-git archive v0.6.2 src desktop tools package.json | tar -x -C "$baseline"
-ln -s "$PWD/node_modules" "$baseline/node_modules"
+git archive v0.6.2 src desktop tools package.json package-lock.json | tar -x -C "$baseline"
+npm ci --prefix "$baseline" --ignore-scripts
 cp tools/benchmark-suite.mjs "$baseline/tools/"
 node "$baseline/tools/benchmark-suite.mjs" --out-json out/v0.6.2.json
 node tools/benchmark-suite.mjs --baseline out/v0.6.2.json --out-json out/bench.json --out-md out/bench.md
@@ -45,7 +44,7 @@ Each run averaged **0.5 confirmations** across two simulated sequences, with **0
 
 ### Issue `#144`–`#148` verification & pending evidence matrix
 
-| Issue | Capability (v0.7.0) | Verified evidence (automated / fixture / same-host) | Pending real-device verification |
+| Issue | Capability | Verified evidence (automated / fixture / same-host) | Pending real-device verification |
 | --- | --- | --- | --- |
 | **`#144`** | Windows UI Automation (UIA) read-only control collector & Single vision integration | Automated unit & protocol tests for COM/UIA property filtering, password redaction, protected rects, 150 ms budget, cloaked/occluded window checks, and strict separation from `ValuePattern`/`TextPattern` (`simulated_protocol`). | **Pending real-device verification:** Physical Windows 10/11 x64 desktop across native Win32, UWP, Chromium/Electron apps, high-DPI multi-monitor setups, and UAC/elevated-window boundaries. |
 | **`#145`** | Optional local multilingual speech pack (`198 MB` MIT Whisper Base + `644 KB` Silero VAD for `bn`, `hi`, `auto`) | Automated pack catalog, SHA-256 verification, atomic install/rollback, offline `.tar.bz2` + `silero_vad.onnx` import, and language-to-engine routing tests (`simulated_protocol` / `controlled_fixture`). Unlike the default streaming `zh-en` Zipformer pack, Whisper Base uses **VAD-segmented offline decoding** (`streaming: false`, no speculative streaming lookahead). As a compact `74M` model, Bengali (`bn`), Hindi (`hi`) and code-switched speech may output phonetic spelling variations or Latin romanization, while deterministic offline `bn`/`hi` shortcuts match Bengali/Devanagari Unicode script phrases. | **Pending real-device verification:** Live microphone WER and P50/P95 latency for Bengali (`বাংলা`), Hindi (`हिन्दी`) and code-switched utterances across real macOS, Windows and Linux hardware. |
@@ -53,9 +52,9 @@ Each run averaged **0.5 confirmations** across two simulated sequences, with **0
 | **`#147`** | Experimental isolated background browser search | Automated unit, protocol and local loopback fixture checks for per-request domain/query approval, signed-out isolation, zero focus/clipboard impact, CAPTCHA/login/POST/download/redirect blocking, and no foreground fallback (`controlled_fixture` / `simulated_protocol`). | **Pending real-device verification:** Packaged macOS/Windows/Linux desktop sessions running against live public HTTPS websites under real network latency and anti-bot challenges. |
 | **`#148`** | Multi-step guided walkthroughs verifying visible progress in `Guide only` | Automated state-machine, zero-input guard, pause/**Resume guide**, scope-change stop, and controlled HTML fixture walkthrough checks (`controlled_fixture`). | **Pending real-device verification:** Real third-party desktop applications with live vision model providers (OpenAI, DeepSeek, Gemini, Anthropic, Codex) and spontaneous human pacing. |
 
-Additional items currently **Pending real-device verification**: live paid cloud endpoints for **OpenAI Realtime** (`wss://api.openai.com/v1/realtime`), **Gemini Live**, and cross-app end-to-end confirmation counts under **Smart** / **Turbo** on physical macOS, Windows, and Linux desktops.
+Additional items currently **Pending real-device verification**: live paid cloud endpoints for **OpenAI Realtime** (`wss://api.openai.com/v1/realtime`), **Gemini Live**, **Qwen Live**, and cross-app end-to-end confirmation counts under **Smart** / **Turbo** on physical macOS, Windows, and Linux desktops.
 
-## Desktop workflows in v0.6.2
+## Desktop workflows in v0.6.4
 
 The benchmarks below describe the builds and environments used for each run. The current desktop features have separate verification limits.
 
@@ -64,8 +63,10 @@ The benchmarks below describe the builds and environments used for each run. The
 | **Approval** | [Approval tiers](getting-started.md#approval) apply to desktop vision. `always` prompts for clicks, drags, typing and key presses. `smart` allows verified low-risk steps. Dual automatic clicks also need an independent location match and a low-risk verdict. `turbo` lasts one session in Single or in Dual with a fast risk verifier. Sensitive actions still require confirmation in every tier. | Unit and session tests cover decisions. Cross-app confirmation counts remain unmeasured. |
 | **Virtual pointer and display selection** | On macOS, Windows and X11, the overlay shows the target. Clicks recheck focus, display and takeover before moving the system pointer. User input cancels its return. Drags, scrolls and hovers use native paths. | Pointer displacement time and click latency percentiles are unmeasured. Earlier X11 tests predate cursor return. |
 | **Local speech and offline playback** | Warmup preloads an installed recognizer without opening the mic. Optional offline prompts use `say`, SAPI, `spd-say` or `espeak-ng`. Speaker mode pauses mic input. Headphone mode allows voice interruption. | Warmup savings and time to silence on real hardware are unmeasured. `SKYDIVE_TIMINGS=1` logs `ttsStop`. |
-| **Gemini Vision and Codex CLI** | Gemini Vision defaults to `gemini-2.5-flash`. Codex uses a read-only local CLI to send images and task context to the Codex service, with streaming previews and AX disabled. | No comparative latency measurements. The Codex CLI check covered macOS with `codex-cli 0.172.0`. Windows and Linux remain unverified. |
+| **Gemini Vision and Codex CLI** | Gemini Vision defaults to `gemini-helium`. Codex uses a read-only local CLI to send images and task context to the Codex service, with streaming previews and AX disabled. | No comparative latency measurements. The Codex CLI check covered macOS with `codex-cli 0.172.0`. Windows and Linux remain unverified. |
 | **Gemini Live** | Opting in streams microphone audio to Google. Actions require separate screen consent and follow the active approval and verification settings. | Voice, interruption and action latencies are unmeasured on real devices. |
+| **Live interruption and recovery** | A follow-up question leaves the task paused. Continuing requires a fresh observation and review. Qwen Live sends text or audio and tool results to Alibaba Cloud. Desktop interactions require separate screen consent and per-action approval. | [Simulated live tests](testing.md#live-interruption-and-windows-typing-recovery) cover pause and review. Live latency is unmeasured. |
+| **Windows typing recovery** | [Local verification](windows-input-verifier.md) checks a supported field after a takeover. An exact prefix requires a separate approval for the missing text. | Mock UIA and session tests cover complete, partial and uncertain input. Support varies by control. |
 | **Linux Wayland and AppImage** | Wayland defaults to ScreenCast for annotations. Pointer injection requires a verified global stop shortcut and RemoteDesktop permission. Keyboard injection, cursor return and XWayland fallback are disabled. [AppImage packaging](getting-started.md#linux) is independent of the display backend. | Protocol and package structure tests only. GNOME/KDE Wayland and AppImage startup on a clean Linux x64 host need verification. Use X11 for full control. |
 
 ## Duplex controls

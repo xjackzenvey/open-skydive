@@ -125,9 +125,10 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
+    env: &windows-env
       BUNDLE_VOICE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.with_voice) }}
-      SIGN_POLICY: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || (github.event_name == 'workflow_dispatch' && inputs.sign_windows && 'test-signing') || '' }}
+      # Only v0.6.4 ships unsigned while the Windows release certificate is pending.
+      SIGN_POLICY: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref != 'refs/tags/v0.6.4' && 'release-signing' || (github.event_name == 'workflow_dispatch' && inputs.sign_windows && 'test-signing') || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -195,9 +196,7 @@ jobs:
     needs: windows-build
     runs-on: windows-latest
     timeout-minutes: 15
-    env:
-      BUNDLE_VOICE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.with_voice) }}
-      SIGN_POLICY: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || (github.event_name == 'workflow_dispatch' && inputs.sign_windows && 'test-signing') || '' }}
+    env: *windows-env
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -391,6 +390,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: out
+          pattern: '{linux-installers,mac-installers,windows-installer}'
           merge-multiple: true
       - name: Build release manifest, standalone HTML and checksums
         run: |
@@ -406,11 +406,14 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" out/* --clobber --repo "$GITHUB_REPOSITORY"
           else
+            notes="docs/releases/$GITHUB_REF_NAME.md"
+            extra=()
+            if [ -f "$notes" ]; then extra=(--notes-file "$notes"); fi
             gh release create "$GITHUB_REF_NAME" out/* \
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
               --title "Open Skydive ${GITHUB_REF_NAME#v}" \
-              --generate-notes
+              --generate-notes "${extra[@]}"
           fi
       - name: Sync Homebrew tap when configured
         env:

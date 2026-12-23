@@ -2,7 +2,7 @@
   "name": "open-skydive",
   "productName": "Open Skydive",
   "private": true,
-  "version": "0.6.3",
+  "version": "0.6.4",
   "license": "Apache-2.0",
   "description": "Steer a desktop with speech, text and live annotations.",
   "type": "module",
