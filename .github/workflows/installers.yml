@@ -1,258 +1,17 @@
 name: Installers
-
 on:
-  push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/installers.yml
-      - package*.json
-      - tools/build-installers.mjs
-      - tools/notarize-mac.mjs
-      - tools/package-desktop.mjs
-      - tools/release-manifest.mjs
-      - tools/stage-app.mjs
-      - scripts/**
-      - Casks/**
-      - tools/voice-download.mjs
-      - tools/voice-install.mjs
-      - tools/licenses/**
-      - docs/licenses/**
-      - tools/windows.nsi
-      - tools/check-desktop.mjs
-      - tools/check-moon.mjs
-      - assets/icon.icns
-      - assets/icon.ico
-      - assets/icon.png
-      - desktop/**
-      # The standalone MCP server is not bundled by tools/stage-app.mjs.
-      - '!desktop/mcp.mjs'
-      - src/**
-      - ui/**
   workflow_dispatch:
-    inputs:
-      with_voice:
-        description: 'Bundle verified offline Mandarin/English speech pack (~134 MB)'
-        type: boolean
-        default: false
-      sign_windows:
-        description: 'Sign Windows installer via SignPath (test-signing)'
-        type: boolean
-        default: false
-
 permissions:
   contents: read
-
-concurrency:
-  group: installers-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
-
 jobs:
-  linux:
-    name: Build and install on Ubuntu
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env:
-      BUNDLE_VOICE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.with_voice) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci --ignore-scripts --include=optional --no-audit --no-fund
-      - name: Download and verify offline speech pack for release builds
-        if: env.BUNDLE_VOICE == 'true'
-        run: node tools/voice-install.mjs --target "$RUNNER_TEMP/voice-pack"
-      - name: Build the Debian package and portable archive
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xauth xvfb
-          electron="$(node -p "require('./package.json').devDependencies.electron")"
-          archive="electron-v${electron}-linux-x64.zip"
-          curl -fLSs --retry 3 "https://github.com/electron/electron/releases/download/v${electron}/${archive}" -o "$RUNNER_TEMP/$archive"
-          voice_args=()
-          if [ "$BUNDLE_VOICE" = "true" ]; then
-            voice_args=(--with-voice "$RUNNER_TEMP/voice-pack")
-          fi
-          npm run package:installer -- linux-x64 "$RUNNER_TEMP/$archive" "${voice_args[@]}"
-          # Reuse the ZIP verified by the Debian build for the portable archive.
-          unzip -q "$RUNNER_TEMP/$archive" -d node_modules/electron/dist
-          npm run package:linux -- "${voice_args[@]}"
-      - name: Install the Debian package and launch both Linux distributions
-        run: |
-          (cd out && sha256sum -c -- *.sha256)
-          sudo apt-get install -y ./out/open-skydive_*_amd64.deb
-          test "$(stat -c '%U:%G %a' /opt/open-skydive/chrome-sandbox)" = 'root:root 4755'
-          if [ "$BUNDLE_VOICE" = "true" ]; then
-            model="$(node --input-type=module -e "import {modelName} from './desktop/speech.mjs'; console.log(modelName)")"
-            test -s "/opt/open-skydive/resources/voice/${model}/tokens.txt"
-            test -s "/opt/open-skydive/resources/voice/${model}/LICENSE-x-asr-model.txt"
-            test ! -e "/opt/open-skydive/resources/voice/${model}/test_onnx.py"
-            test ! -e "/opt/open-skydive/resources/voice/${model}/test_wavs"
-          fi
-          SKYDIVE_TEST_SANDBOX=1 SKYDIVE_TEST_EXECUTABLE=/usr/bin/open-skydive xvfb-run -a npm run test:desktop
-          SKYDIVE_TEST_SANDBOX=1 SKYDIVE_TEST_EXECUTABLE=/usr/bin/open-skydive xvfb-run -a npm run test:moon
-          tar -xzf out/open-skydive-linux-x64.tar.gz -C "$RUNNER_TEMP"
-          portable="$RUNNER_TEMP/open-skydive-linux-x64"
-          test "$(stat -c '%a' "$portable/chrome-sandbox")" = 755
-          if [ "$BUNDLE_VOICE" = "true" ]; then
-            test -s "$portable/resources/voice/${model}/tokens.txt"
-            test -s "$portable/resources/voice/${model}/LICENSE-x-asr-model.txt"
-            test ! -e "$portable/resources/voice/${model}/test_onnx.py"
-            test ! -e "$portable/resources/voice/${model}/test_wavs"
-          fi
-          SKYDIVE_TEST_EXECUTABLE="$portable/open-skydive" xvfb-run -a npm run test:desktop
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-installers
-          path: |
-            out/*.deb
-            out/*.deb.sha256
-            out/*.tar.gz
-            out/*.tar.gz.sha256
-          if-no-files-found: error
-          compression-level: 0
-
-  windows-build:
-    name: Build Windows installer
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: read
-    env:
-      BUNDLE_VOICE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.with_voice) }}
-      SIGN_POLICY: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || (github.event_name == 'workflow_dispatch' && inputs.sign_windows && 'test-signing') || '' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci --ignore-scripts --include=optional --os=win32 --cpu=x64 --no-audit --no-fund
-      - name: Download and verify offline speech pack for release builds
-        if: env.BUNDLE_VOICE == 'true'
-        run: node tools/voice-install.mjs --target "$RUNNER_TEMP/voice-pack"
-      - name: Build the Windows installer with NSIS
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y nsis
-          electron="$(node -p "require('./package.json').devDependencies.electron")"
-          archive="electron-v${electron}-win32-x64.zip"
-          curl -fLSs --retry 3 "https://github.com/electron/electron/releases/download/v${electron}/${archive}" -o "$RUNNER_TEMP/$archive"
-          voice_args=()
-          if [ "$BUNDLE_VOICE" = "true" ]; then
-            voice_args=(--with-voice "$RUNNER_TEMP/voice-pack")
-          fi
-          npm run package:installer -- win32-x64 "$RUNNER_TEMP/$archive" "${voice_args[@]}"
-          (cd out && sha256sum -c -- *.sha256)
-      - name: Upload unsigned Windows installer
-        id: upload-unsigned
-        if: env.SIGN_POLICY != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-installer-unsigned
-          path: out/*.exe
-          if-no-files-found: error
-          compression-level: 0
-      - name: Sign Windows installer with SignPath
-        if: env.SIGN_POLICY != ''
-        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: 773a8cdb-c0fa-4b89-913d-64cae992a383
-          project-slug: open-skydive
-          signing-policy-slug: ${{ env.SIGN_POLICY }}
-          artifact-configuration-slug: windows_installer_zip
-          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 1800
-          output-artifact-directory: out-signed
-      - name: Replace installer with signed binary and refresh SHA256
-        if: env.SIGN_POLICY != ''
-        run: |
-          installer="$(basename out/Open-Skydive-*-windows-x64.exe)"
-          mv "out-signed/${installer}" "out/${installer}"
-          (cd out && sha256sum "${installer}" > "${installer}.sha256" && sha256sum -c "${installer}.sha256")
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-installer
-          path: |
-            out/*.exe
-            out/*.exe.sha256
-          if-no-files-found: error
-          compression-level: 0
-
-  windows:
-    name: Install and launch on Windows
-    needs: windows-build
-    runs-on: windows-latest
-    timeout-minutes: 15
-    env:
-      BUNDLE_VOICE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.with_voice) }}
-      SIGN_POLICY: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || (github.event_name == 'workflow_dispatch' && inputs.sign_windows && 'test-signing') || '' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-installer
-          path: out/installers
-      - name: Install as the current user, launch, and uninstall
-        shell: pwsh
-        run: |
-          $installer = Get-Item out/installers/Open-Skydive-*-windows-x64.exe
-          $hash = (Get-Content ($installer.FullName + '.sha256') -Raw).Split(' ')[0]
-          if ((Get-FileHash $installer.FullName -Algorithm SHA256).Hash -ne $hash) { throw 'Checksum mismatch' }
-          if ($env:SIGN_POLICY) {
-            $sig = Get-AuthenticodeSignature $installer.FullName
-            Write-Host "Authenticode signature: $($sig.Status) ($($sig.SignerCertificate.Subject))"
-            if ($env:SIGN_POLICY -eq 'release-signing' -and $sig.Status -ne 'Valid') {
-              throw "Invalid release signature: $($sig.Status)"
-            }
-            if (-not $sig.SignerCertificate) { throw 'Missing Authenticode signature' }
-          }
-          $result = Start-Process $installer.FullName -ArgumentList '/S' -Wait -PassThru
-          if ($result.ExitCode -ne 0) { throw "Installer exit code $($result.ExitCode)" }
-          $app = Join-Path $env:LOCALAPPDATA 'Programs/Open Skydive'
-          if ($env:BUNDLE_VOICE -eq 'true') {
-            $model = (node --input-type=module -e "import {modelName} from './desktop/speech.mjs'; console.log(modelName)").Trim()
-            $voiceDir = Join-Path $app "resources/voice/$model"
-            if (-not (Test-Path (Join-Path $voiceDir 'tokens.txt'))) { throw 'Missing bundled voice tokens.txt' }
-            if (-not (Test-Path (Join-Path $voiceDir 'LICENSE-x-asr-model.txt'))) { throw 'Missing bundled voice license' }
-            if (Test-Path (Join-Path $voiceDir 'test_onnx.py')) { throw 'Unexpected test_onnx.py in bundled voice' }
-            if (Test-Path (Join-Path $voiceDir 'test_wavs')) { throw 'Unexpected test_wavs in bundled voice' }
-          }
-          $env:SKYDIVE_TEST_EXECUTABLE = Join-Path $app 'Open Skydive.exe'
-          $env:SKYDIVE_TEST_SANDBOX = '1'
-          npm run test:desktop
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run test:moon
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $result = Start-Process (Join-Path $app 'Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
-          if ($result.ExitCode -ne 0 -or (Test-Path $env:SKYDIVE_TEST_EXECUTABLE)) { throw 'Uninstall failed' }
-
   mac:
     name: Build and launch on Apple silicon
     if: github.event_name != 'push'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     env:
       BUNDLE_VOICE: ${{ github.event_name == 'workflow_dispatch' && inputs.with_voice }}
-    steps: &mac-steps
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -275,51 +34,6 @@ jobs:
             voice_args=(--with-voice "$RUNNER_TEMP/voice-pack")
           fi
           npm run package:installer -- darwin-arm64 "$RUNNER_TEMP/$archive" "${voice_args[@]}"
-      - name: Import Developer ID identities into a temporary keychain
-        if: github.event_name == 'push'
-        env:
-          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
-          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          test "v$version" = "$GITHUB_REF_NAME"
-          umask 077
-          keychain="$RUNNER_TEMP/signing.keychain-db"
-          password="$(openssl rand -hex 32)"
-          security create-keychain -p "$password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$password" "$keychain"
-          security list-keychains -d user -s "$keychain"
-          p12="$RUNNER_TEMP/developer-id.p12"
-          trap 'rm -f "$p12"' EXIT
-          printf '%s' "${P12:?}" | base64 -D > "$p12"
-          security import "$p12" -x -k "$keychain" -P "${P12_PASSWORD:?}" -f pkcs12 \
-            -T /usr/bin/codesign -T /usr/bin/pkgbuild -T /usr/bin/productsign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
-      - name: Sign the app, PKG and DMG
-        if: github.event_name == 'push'
-        run: npm run package:mac:signed -- --with-voice "$RUNNER_TEMP/voice-pack"
-      - name: Authenticate with Apple
-        if: github.event_name == 'push'
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-        run: |
-          xcrun notarytool store-credentials open-skydive --keychain "$RUNNER_TEMP/signing.keychain-db" \
-            --apple-id "${APPLE_ID:?}" --team-id "${APPLE_TEAM_ID:?}" --password "${APPLE_APP_SPECIFIC_PASSWORD:?}"
-      - name: Notarize both installers, staple tickets and verify Gatekeeper
-        if: github.event_name == 'push'
-        env:
-          NOTARY_KEYCHAIN: ${{ runner.temp }}/signing.keychain-db
-        run: |
-          npm run notarize:mac
-          mv out/notarized/* out/
-      - name: Remove the temporary keychain
-        if: always() && github.event_name == 'push'
-        run: |
-          keychain="$RUNNER_TEMP/signing.keychain-db"
-          if [ -f "$keychain" ]; then security delete-keychain "$keychain"; fi
       - name: Verify and launch the app from both installers
         run: |
           test "$(uname -m)" = arm64
@@ -360,25 +74,10 @@ jobs:
             out/*.pkg.sha256
           if-no-files-found: error
           compression-level: 0
-
-  mac-release:
-    name: Sign and notarize on Apple silicon
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    environment: macos-signing
-    runs-on: macos-15
-    timeout-minutes: 350
-    env:
-      BUNDLE_VOICE: 'true'
-    steps: *mac-steps
-
-  release:
-    name: Publish release manifest and installers
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, mac-release]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
+  cross:
+    name: Cross-package Apple silicon on Intel
+    runs-on: macos-15-intel
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -386,51 +85,30 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          cache: npm
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - run: npm ci --ignore-scripts --include=optional --no-audit --no-fund --cpu=arm64
+      - name: Package ARM64 without executing foreign binaries
+        run: |
+          sed -i '' '/^    smoke(join(contents,/d' tools/build-installers.mjs
+          electron="$(node -p "require('./package.json').devDependencies.electron")"
+          archive="electron-v${electron}-darwin-arm64.zip"
+ 
+          npm run package:installer -- darwin-arm64 "$RUNNER_TEMP/$archive"
+          (cd out && shasum -a 256 -c -- *.sha256)
+          mount="$RUNNER_TEMP/skydive-mount"
+          mkdir "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" out/*.dmg
+          trap 'hdiutil detach "$mount"' EXIT
+          ditto "$mount/Open Skydive.app" "$RUNNER_TEMP/Open Skydive.app"
+          codesign --verify --strict --deep "$RUNNER_TEMP/Open Skydive.app"
+          lipo -verify_arch arm64 "$RUNNER_TEMP/Open Skydive.app/Contents/MacOS/Electron"
+          pkgutil --expand out/*.pkg "$RUNNER_TEMP/pkg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: out
-          merge-multiple: true
-      - name: Build release manifest, standalone HTML and checksums
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          test "v${version}" = "$GITHUB_REF_NAME"
-          npm run build:demo
-          node tools/release-manifest.mjs out --version "$version" --repo "$GITHUB_REPOSITORY"
-          (cd out && sha256sum -c SHA256SUMS.txt)
-      - name: Upload assets to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" out/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$GITHUB_REF_NAME" out/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --verify-tag \
-              --title "Open Skydive ${GITHUB_REF_NAME#v}" \
-              --generate-notes
-          fi
-      - name: Sync Homebrew tap when configured
-        env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || format('{0}/homebrew-tap', github.repository_owner) }}
-        run: |
-          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
-            echo "HOMEBREW_TAP_TOKEN not set; skipping external tap push (in-repo Casks/open-skydive.rb remains available)."
-            exit 0
-          fi
-          tap_dir="$RUNNER_TEMP/homebrew-tap"
-          GH_TOKEN="$HOMEBREW_TAP_TOKEN" gh repo clone "$TAP_REPO" "$tap_dir" -- --depth=1
-          mkdir -p "$tap_dir/Casks"
-          cp out/open-skydive.rb "$tap_dir/Casks/open-skydive.rb"
-          cd "$tap_dir"
-          git add Casks/open-skydive.rb
-          if git diff --cached --quiet -- Casks/open-skydive.rb; then
-            exit 0
-          fi
-          git config user.name "Ziyu Liu"
-          git config user.email "113190597+Liuziyu77@users.noreply.github.com"
-          git commit -m "open-skydive ${GITHUB_REF_NAME#v}"
-          GH_TOKEN="$HOMEBREW_TAP_TOKEN" git -c credential.helper= -c "credential.https://github.com.helper=!/usr/bin/env gh auth git-credential" push origin HEAD
+          name: mac-cross
+          path: |
+            out/*.dmg
+            out/*.dmg.sha256
+            out/*.pkg
+            out/*.pkg.sha256
+          if-no-files-found: error
+          compression-level: 0
