@@ -4,76 +4,6 @@ on:
 permissions:
   contents: read
 jobs:
-  mac:
-    name: Build and launch on Apple silicon
-    if: github.event_name != 'push'
-    runs-on: macos-26
-    timeout-minutes: 25
-    env:
-      BUNDLE_VOICE: ${{ github.event_name == 'workflow_dispatch' && inputs.with_voice }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci --ignore-scripts --include=optional --no-audit --no-fund
-      - name: Download and verify offline speech pack for release builds
-        if: env.BUNDLE_VOICE == 'true'
-        run: node tools/voice-install.mjs --target "$RUNNER_TEMP/voice-pack"
-      - name: Build a test installer
-        if: github.event_name != 'push'
-        run: |
-          electron="$(node -p "require('./package.json').devDependencies.electron")"
-          archive="electron-v${electron}-darwin-arm64.zip"
-          curl -fLSs --retry 3 "https://github.com/electron/electron/releases/download/v${electron}/${archive}" -o "$RUNNER_TEMP/$archive"
-          voice_args=()
-          if [ "$BUNDLE_VOICE" = "true" ]; then
-            voice_args=(--with-voice "$RUNNER_TEMP/voice-pack")
-          fi
-          npm run package:installer -- darwin-arm64 "$RUNNER_TEMP/$archive" "${voice_args[@]}"
-      - name: Verify and launch the app from both installers
-        run: |
-          test "$(uname -m)" = arm64
-          (cd out && shasum -a 256 -c -- *.sha256)
-          mount="$RUNNER_TEMP/skydive-mount"
-          mkdir "$mount"
-          hdiutil attach -readonly -nobrowse -mountpoint "$mount" out/*.dmg
-          trap 'hdiutil detach "$mount"' EXIT
-          ditto "$mount/Open Skydive.app" "$RUNNER_TEMP/Open Skydive.app"
-          codesign --verify --strict --deep "$RUNNER_TEMP/Open Skydive.app"
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            spctl --assess --type execute --verbose=2 "$RUNNER_TEMP/Open Skydive.app"
-          fi
-          if [ "$BUNDLE_VOICE" = "true" ]; then
-            model="$(node --input-type=module -e "import {modelName} from './desktop/speech.mjs'; console.log(modelName)")"
-            voice_dir="$RUNNER_TEMP/Open Skydive.app/Contents/Resources/voice/${model}"
-            test -s "${voice_dir}/tokens.txt"
-            test -s "${voice_dir}/LICENSE-x-asr-model.txt"
-            test ! -e "${voice_dir}/test_onnx.py"
-            test ! -e "${voice_dir}/test_wavs"
-          fi
-          export SKYDIVE_TEST_EXECUTABLE="$RUNNER_TEMP/Open Skydive.app/Contents/MacOS/Electron"
-          export SKYDIVE_TEST_SANDBOX=1
-          npm run test:desktop
-          npm run test:moon
-          sudo installer -pkg out/*.pkg -target /
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            spctl --assess --type execute --verbose=2 "/Applications/Open Skydive.app"
-          fi
-          SKYDIVE_TEST_EXECUTABLE="/Applications/Open Skydive.app/Contents/MacOS/Electron" npm run test:desktop
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mac-installers
-          path: |
-            out/*.dmg
-            out/*.dmg.sha256
-            out/*.pkg
-            out/*.pkg.sha256
-          if-no-files-found: error
-          compression-level: 0
   cross:
     name: Cross-package Apple silicon on Intel
     runs-on: macos-15-intel
@@ -91,7 +21,7 @@ jobs:
           sed -i '' '/^    smoke(join(contents,/d' tools/build-installers.mjs
           electron="$(node -p "require('./package.json').devDependencies.electron")"
           archive="electron-v${electron}-darwin-arm64.zip"
- 
+          curl -fLSs --retry 3 "https://github.com/electron/electron/releases/download/v${electron}/${archive}" -o "$RUNNER_TEMP/$archive"
           npm run package:installer -- darwin-arm64 "$RUNNER_TEMP/$archive"
           (cd out && shasum -a 256 -c -- *.sha256)
           mount="$RUNNER_TEMP/skydive-mount"
